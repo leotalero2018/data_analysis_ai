@@ -4,9 +4,9 @@ version = "0.1.0"
 requires-python = ">=3.11"
 dependencies = [
     "streamlit>=1.36",
-    "streamlit-authenticator>=0.3",
+    "streamlit-cookies-controller>=0.0.4",
     "langgraph>=0.2.50",
-    "deepagents>=0.0.5",
+    "deepagents==0.0.5",
     "langchain>=0.3",
     "langchain-openai>=0.2",
     "langchain-google-genai>=2.0",
