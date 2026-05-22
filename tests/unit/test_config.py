@@ -1,30 +1,51 @@
+import os
 import pytest
 from pydantic import ValidationError
 from deep_agent.config import Settings
 
 
-def test_settings_loads_from_env(monkeypatch):
+def _base_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@h:5432/d")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("E2B_API_KEY", "e2b-test")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
     monkeypatch.setenv("FILES_DIR", "/tmp/files")
     monkeypatch.setenv("SESSION_SECRET", "secret")
 
-    s = Settings(_env_file=None)
 
+def test_settings_loads_from_env(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    s = Settings()
     assert s.database_url == "postgresql+psycopg://u:p@h:5432/d"
     assert s.openai_api_key == "sk-test"
-    assert s.max_spawns_per_turn == 5  # default
-    assert s.e2b_exec_timeout_seconds == 60  # default
+    # Defaults
+    assert s.max_spawns_per_turn == 5
+    assert s.e2b_exec_timeout_seconds == 60
+    assert s.max_file_mb == 25
+    assert s.max_pdf_pages == 500
+    assert s.max_tabular_rows == 1_000_000
+    assert s.max_files_per_conv == 20
 
 
 def test_settings_rejects_missing_required(monkeypatch):
-    # Clear required vars so the loader can't find them
-    for var in ("DATABASE_URL", "OPENAI_API_KEY", "E2B_API_KEY",
-                "LANGFUSE_PUBLIC_KEY", "LANGFUSE_SECRET_KEY",
-                "FILES_DIR", "SESSION_SECRET"):
-        monkeypatch.delenv(var, raising=False)
+    monkeypatch.delenv("DATABASE_URL", raising=False)
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+
+def test_at_least_one_provider_key_required(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+
+def test_gemini_only_deploy_allowed(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-test")
+    s = Settings(_env_file=None)
+    assert s.openai_api_key == ""
+    assert s.google_api_key == "g-test"
