@@ -113,6 +113,8 @@ spawn_specialist(role_name: str, system_prompt: str, allowed_tools: list[str]) -
 
 When the planner sees a task that doesn't match a registered specialist (e.g., "translate this contract clause to Spanish legal terms"), it spawns an ad-hoc sub-agent with a tailored prompt and a chosen subset of the global tool registry. The ad-hoc agent runs in its own context, returns a result, and is discarded.
 
+**Implementation note.** `deepagents` 0.0.5 registers its `subagents` list at graph-build time and has no runtime-spawn API. To honor the spec's "runs in its own context, returns a result" semantics, `spawn_specialist` does NOT route through deepagents' own sub-agent dispatch. Instead, the tool function builds a one-shot `langgraph.prebuilt.create_react_agent` inline with the requested system prompt and the allowlisted subset of the global tool registry, invokes it to completion using the same LLM and Langfuse callback as the planner, and returns the final assistant message text as the tool result. The react agent and its state are discarded at the end of the tool call. From the planner's perspective the call looks like any other tool call; from a tracing perspective the inner work appears as nested spans under the `spawn_specialist` tool call in Langfuse and as an entry in `messages.trace_json`.
+
 ### Guardrails on dynamic spawning
 
 1. **Tool allowlist** — `allowed_tools` must be drawn from the global registry. Invented tool names → spawn fails with a clear error.
