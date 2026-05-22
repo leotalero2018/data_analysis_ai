@@ -1,3 +1,4 @@
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -5,7 +6,7 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str
-    openai_api_key: str
+    openai_api_key: str = ""
     google_api_key: str = ""
     e2b_api_key: str
     langfuse_public_key: str
@@ -20,6 +21,19 @@ class Settings(BaseSettings):
     max_spawns_per_turn: int = 5
     e2b_exec_timeout_seconds: int = 60
     turn_timeout_seconds: int = 300
+
+    max_file_mb: int = 25
+    max_pdf_pages: int = 500
+    max_tabular_rows: int = 1_000_000
+    max_files_per_conv: int = 20
+
+    @model_validator(mode="after")
+    def _at_least_one_provider(self) -> "Settings":
+        if not self.openai_api_key and not self.google_api_key:
+            raise ValueError(
+                "at least one of OPENAI_API_KEY or GOOGLE_API_KEY must be set"
+            )
+        return self
 
 
 _settings: Settings | None = None

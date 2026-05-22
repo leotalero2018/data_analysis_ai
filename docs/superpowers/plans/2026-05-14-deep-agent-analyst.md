@@ -303,30 +303,52 @@ git commit -m "chore: project scaffold"
 ```python
 # tests/unit/test_config.py
 import os
+import pytest
+from pydantic import ValidationError
 from deep_agent.config import Settings
 
-def test_settings_loads_from_env(monkeypatch):
+def _base_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@h:5432/d")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("E2B_API_KEY", "e2b-test")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
     monkeypatch.setenv("FILES_DIR", "/tmp/files")
     monkeypatch.setenv("SESSION_SECRET", "secret")
 
+def test_settings_loads_from_env(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     s = Settings()
-
     assert s.database_url == "postgresql+psycopg://u:p@h:5432/d"
     assert s.openai_api_key == "sk-test"
-    assert s.max_spawns_per_turn == 5  # default
-    assert s.e2b_exec_timeout_seconds == 60  # default
+    # Defaults
+    assert s.max_spawns_per_turn == 5
+    assert s.e2b_exec_timeout_seconds == 60
+    assert s.max_file_mb == 25
+    assert s.max_pdf_pages == 500
+    assert s.max_tabular_rows == 1_000_000
+    assert s.max_files_per_conv == 20
 
 def test_settings_rejects_missing_required(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    import pytest
-    from pydantic import ValidationError
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+def test_at_least_one_provider_key_required(monkeypatch):
+    # Neither OPENAI_API_KEY nor GOOGLE_API_KEY set → reject.
+    _base_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+def test_gemini_only_deploy_allowed(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-test")
+    s = Settings(_env_file=None)
+    assert s.openai_api_key == ""
+    assert s.google_api_key == "g-test"
 ```
 
 - [ ] **Step 2: Run test — expect fail**
@@ -338,13 +360,16 @@ Expected: ImportError (module doesn't exist).
 
 ```python
 # src/deep_agent/config.py
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str
-    openai_api_key: str
+    # Provider keys: at least one of openai_api_key / google_api_key must be set
+    # (validated below). Both default to empty so a single-provider deploy works.
+    openai_api_key: str = ""
     google_api_key: str = ""
     e2b_api_key: str
     langfuse_public_key: str
@@ -360,6 +385,21 @@ class Settings(BaseSettings):
     e2b_exec_timeout_seconds: int = 60
     turn_timeout_seconds: int = 300
 
+    # Upload caps (spec §4)
+    max_file_mb: int = 25
+    max_pdf_pages: int = 500
+    max_tabular_rows: int = 1_000_000
+    max_files_per_conv: int = 20
+
+    @model_validator(mode="after")
+    def _at_least_one_provider(self) -> "Settings":
+        if not self.openai_api_key and not self.google_api_key:
+            raise ValueError(
+                "at least one of OPENAI_API_KEY or GOOGLE_API_KEY must be set"
+            )
+        return self
+
+
 _settings: Settings | None = None
 
 def get_settings() -> Settings:
@@ -372,7 +412,7 @@ def get_settings() -> Settings:
 - [ ] **Step 4: Run tests — expect pass**
 
 Run: `pytest tests/unit/test_config.py -v`
-Expected: both pass.
+Expected: 4 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -947,14 +987,20 @@ git commit -m "feat(auth): add_user CLI for invite-only signup"
 ```python
 # tests/unit/test_storage.py
 import uuid
+import pytest
 from pathlib import Path
-from deep_agent.storage.files import save_file, file_path, sidecar_path
+from deep_agent.storage.files import (
+    save_file, file_path, sidecar_path,
+    enforce_upload_size, enforce_per_conversation_count,
+    UploadTooLargeError, TooManyFilesError,
+)
+
+def _reset_settings():
+    import deep_agent.config as cfg; cfg._settings = None
 
 def test_save_file_writes_to_conversation_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("FILES_DIR", str(tmp_path))
-    from deep_agent.config import get_settings
-    get_settings.cache_clear() if hasattr(get_settings, "cache_clear") else None  # ensure reload
-
+    _reset_settings()
     conv_id = uuid.uuid4()
     file_id = uuid.uuid4()
     path = save_file(conv_id, file_id, "sales.csv", b"a,b\n1,2\n")
@@ -966,6 +1012,28 @@ def test_save_file_writes_to_conversation_dir(tmp_path, monkeypatch):
 def test_sidecar_path_replaces_extension(tmp_path):
     p = sidecar_path("/x/abc__doc.pdf", ".txt")
     assert p == "/x/abc__doc.txt"
+
+def test_enforce_upload_size_rejects_over_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILE_MB", "1")
+    _reset_settings()
+    with pytest.raises(UploadTooLargeError):
+        enforce_upload_size(2 * 1024 * 1024)  # 2 MB > 1 MB cap
+
+def test_enforce_upload_size_accepts_under_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILE_MB", "1")
+    _reset_settings()
+    enforce_upload_size(500 * 1024)  # 500 KB; should not raise
+
+def test_enforce_per_conversation_count_rejects_at_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILES_PER_CONV", "3")
+    _reset_settings()
+    with pytest.raises(TooManyFilesError):
+        enforce_per_conversation_count(current_count=3)
+
+def test_enforce_per_conversation_count_accepts_under_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILES_PER_CONV", "3")
+    _reset_settings()
+    enforce_per_conversation_count(current_count=2)  # should not raise
 ```
 
 - [ ] **Step 2: Run — expect fail**
@@ -985,6 +1053,14 @@ import os
 import uuid
 from pathlib import Path
 from deep_agent.config import get_settings
+
+
+class UploadTooLargeError(ValueError):
+    """File exceeds MAX_FILE_MB."""
+
+
+class TooManyFilesError(ValueError):
+    """Conversation already has MAX_FILES_PER_CONV files."""
 
 
 def _root() -> Path:
@@ -1017,18 +1093,37 @@ def list_conversation_files(conversation_id: uuid.UUID) -> list[str]:
     if not d.exists():
         return []
     return [str(p) for p in sorted(d.iterdir()) if p.is_file() and not p.name.endswith((".txt", ".meta.json"))]
+
+
+def enforce_upload_size(size_bytes: int) -> None:
+    """Raise UploadTooLargeError if size exceeds the configured MAX_FILE_MB."""
+    cap_bytes = get_settings().max_file_mb * 1024 * 1024
+    if size_bytes > cap_bytes:
+        raise UploadTooLargeError(
+            f"file size {size_bytes} bytes exceeds cap {cap_bytes} "
+            f"({get_settings().max_file_mb} MB)"
+        )
+
+
+def enforce_per_conversation_count(*, current_count: int) -> None:
+    """Raise TooManyFilesError if the conversation is already at MAX_FILES_PER_CONV."""
+    cap = get_settings().max_files_per_conv
+    if current_count >= cap:
+        raise TooManyFilesError(
+            f"conversation already has {current_count} files; cap is {cap}"
+        )
 ```
 
 - [ ] **Step 4: Run — expect pass**
 
 Run: `pytest tests/unit/test_storage.py -v`
-Expected: 2 passed.
+Expected: 6 passed.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/deep_agent/storage/ tests/unit/test_storage.py
-git commit -m "feat(storage): per-conversation file paths + writes"
+git commit -m "feat(storage): per-conversation file paths, writes, and upload caps"
 ```
 
 ---
@@ -1254,7 +1349,11 @@ git commit -m "feat(parsers): PDF and Word extraction"
 Append:
 
 ```python
-from deep_agent.parsers.dispatch import parse_upload
+import pytest
+from deep_agent.parsers.dispatch import parse_upload, PdfTooManyPagesError, TabularTooManyRowsError
+
+def _reset_settings():
+    import deep_agent.config as cfg; cfg._settings = None
 
 def test_dispatch_csv(tmp_path):
     src = tmp_path / "data.csv"
@@ -1264,9 +1363,29 @@ def test_dispatch_csv(tmp_path):
     assert result["schema"]["row_count"] == 2
 
 def test_dispatch_unknown():
-    import pytest
     with pytest.raises(ValueError):
         parse_upload("/tmp/x.xyz", filename="x.xyz", mime="application/octet-stream")
+
+def test_dispatch_csv_rejects_over_row_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAX_TABULAR_ROWS", "2")
+    _reset_settings()
+    src = tmp_path / "big.csv"
+    src.write_text("a,b\n1,2\n3,4\n5,6\n")  # 3 data rows > cap of 2
+    with pytest.raises(TabularTooManyRowsError):
+        parse_upload(str(src), filename="big.csv", mime="text/csv")
+
+# PDF page-cap rejection is exercised in integration tests where a real PDF
+# with > MAX_PDF_PAGES is fixture-cheap. Unit-level coverage via mock:
+def test_dispatch_pdf_rejects_over_page_cap(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    monkeypatch.setenv("MAX_PDF_PAGES", "1")
+    _reset_settings()
+    src = tmp_path / "x.pdf"
+    src.write_bytes(b"%PDF-1.4\n%%EOF\n")  # bytes don't matter; we patch extract_pdf
+    fake = {"page_count": 5, "pages": ["a"] * 5, "text": "a"}
+    with patch("deep_agent.parsers.dispatch.extract_pdf", return_value=fake):
+        with pytest.raises(PdfTooManyPagesError):
+            parse_upload(str(src), filename="x.pdf", mime="application/pdf")
 ```
 
 - [ ] **Step 2: Implement**
@@ -1274,6 +1393,7 @@ def test_dispatch_unknown():
 ```python
 # src/deep_agent/parsers/dispatch.py
 from pathlib import Path
+from deep_agent.config import get_settings
 from deep_agent.parsers.tabular import parse_tabular_schema, write_schema_sidecar
 from deep_agent.parsers.pdf import extract_pdf
 from deep_agent.parsers.docx import extract_docx
@@ -1285,14 +1405,35 @@ DOCX_EXTS = {".docx"}
 TEXT_EXTS = {".txt", ".md"}
 
 
+class PdfTooManyPagesError(ValueError):
+    """PDF exceeds MAX_PDF_PAGES."""
+
+
+class TabularTooManyRowsError(ValueError):
+    """Tabular file exceeds MAX_TABULAR_ROWS."""
+
+
 def parse_upload(storage_path: str, *, filename: str, mime: str | None) -> dict:
+    """Parse an uploaded file. Enforces post-parse upload caps (spec §4):
+    PDFs over MAX_PDF_PAGES or tabular files over MAX_TABULAR_ROWS are rejected
+    with a dedicated exception that the caller surfaces inline.
+    """
+    s = get_settings()
     ext = Path(filename).suffix.lower()
     if ext in TABULAR_EXTS:
         hint = parse_tabular_schema(storage_path)
+        if hint.get("row_count", 0) > s.max_tabular_rows:
+            raise TabularTooManyRowsError(
+                f"{filename} has {hint['row_count']} rows; cap is {s.max_tabular_rows}"
+            )
         sidecar = write_schema_sidecar(storage_path, hint)
         return {"kind": "tabular", "schema": hint, "sidecar_path": sidecar}
     if ext in PDF_EXTS:
         data = extract_pdf(storage_path)
+        if data["page_count"] > s.max_pdf_pages:
+            raise PdfTooManyPagesError(
+                f"{filename} has {data['page_count']} pages; cap is {s.max_pdf_pages}"
+            )
         txt_path = sidecar_path(storage_path, ".txt")
         Path(txt_path).write_text(data["text"])
         return {"kind": "document", "text": data["text"], "pages": data["pages"], "sidecar_path": txt_path}
@@ -1310,13 +1451,13 @@ def parse_upload(storage_path: str, *, filename: str, mime: str | None) -> dict:
 - [ ] **Step 3: Run — expect pass**
 
 Run: `pytest tests/unit/test_parsers.py -v`
-Expected: 5 passed.
+Expected: 7 passed.
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add src/deep_agent/parsers/dispatch.py tests/unit/test_parsers.py
-git commit -m "feat(parsers): dispatch + sidecar writer"
+git commit -m "feat(parsers): dispatch + sidecar writer + page/row caps"
 ```
 
 ---
@@ -3040,9 +3181,13 @@ def test_attach_csv_creates_file_row_and_schema_hint(monkeypatch, tmp_path):
 # src/deep_agent/service/agent_service.py
 from __future__ import annotations
 import uuid
+from pathlib import Path
+from sqlalchemy import select, func
 from deep_agent.db.session import db_session
 from deep_agent.db.models import File, Conversation
-from deep_agent.storage.files import save_file
+from deep_agent.storage.files import (
+    save_file, enforce_upload_size, enforce_per_conversation_count,
+)
 from deep_agent.parsers.dispatch import parse_upload
 from deep_agent.embeddings.chunker import chunk_pages
 from deep_agent.embeddings.client import embed_texts
@@ -3053,20 +3198,30 @@ class AgentService:
     def attach_file(
         self, *, conversation_id: uuid.UUID, filename: str, data: bytes, mime: str | None,
     ) -> uuid.UUID:
-        # Resolve the conversation's locked embedding provider up front;
-        # this also validates that the conversation exists.
+        # Pre-write enforcement: file size + per-conversation file count caps
+        # (spec §4 step 2). Reject before anything hits disk or DB.
+        enforce_upload_size(len(data))
+
         with db_session() as db:
             conv = db.get(Conversation, conversation_id)
             if conv is None:
                 raise ValueError(f"conversation not found: {conversation_id}")
             provider = conv.embedding_provider
+            current_count = db.execute(
+                select(func.count(File.id)).where(File.conversation_id == conversation_id)
+            ).scalar_one()
+            enforce_per_conversation_count(current_count=current_count)
 
         file_id = uuid.uuid4()
         storage_path = save_file(conversation_id, file_id, filename, data)
 
+        # Post-parse enforcement happens inside parse_upload (PDF pages,
+        # tabular rows). If parsing or a cap raises, roll back the file on
+        # disk so we don't leak orphaned uploads.
         try:
             parsed = parse_upload(storage_path, filename=filename, mime=mime)
-        except ValueError as e:
+        except ValueError:
+            Path(storage_path).unlink(missing_ok=True)
             raise
 
         with db_session() as db:
@@ -3113,7 +3268,11 @@ git commit -m "feat(service): AgentService.attach_file with parse + embed"
 
 ---
 
-## Task 28: PostgresSaver + `run_turn` (sync, no streaming)
+## Task 28: PostgresSaver + `run_turn` (sync, no streaming) with title auto-generation
+
+After a successful first assistant turn, `run_turn` opportunistically generates
+a 6-word title via a cheap LLM call (spec §5). Failures are swallowed and
+retried on subsequent turns while `title IS NULL AND title_edited_at IS NULL`.
 
 **Files:**
 - Modify: `src/deep_agent/service/agent_service.py`
@@ -3170,7 +3329,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection
 from deep_agent.config import get_settings
 from deep_agent.db.session import db_session
-from deep_agent.db.models import Message, File
+from deep_agent.db.models import Message, File, Conversation
 from deep_agent.storage.files import file_path
 from deep_agent.tools.files import VirtualFS
 from deep_agent.tools.run_python import LazySandboxHandle
@@ -3263,7 +3422,60 @@ class AgentService:
                 content=assistant, trace_json=trace,
             ))
 
+        # Opportunistic title auto-generation (spec §5). Never fails the turn.
+        self._maybe_generate_title(
+            conversation_id=conversation_id,
+            llm=llm,
+            user_message=user_message,
+            assistant_message=assistant,
+        )
+
         return {"assistant": assistant, "trace": trace, "duration_ms": int((time.time() - start) * 1000)}
+
+    def _maybe_generate_title(
+        self, *, conversation_id: uuid.UUID, llm, user_message: str, assistant_message: str,
+    ) -> None:
+        """Generate a 6-word title for the conversation if missing and not user-edited.
+
+        Idempotent and best-effort:
+        - Skips if title IS NOT NULL or title_edited_at IS NOT NULL.
+        - Swallows LLM errors (rate limit, timeout, garbage output); next turn retries.
+        - Trims to 60 chars and strips wrapping quotes / trailing punctuation.
+        """
+        from langchain_core.messages import HumanMessage
+        from deep_agent.observability.logs import emit
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            if conv is None:
+                return
+            if conv.title is not None or conv.title_edited_at is not None:
+                return
+
+        prompt = (
+            "Summarize this exchange in <=6 words. No quotes. No trailing punctuation.\n\n"
+            f"USER: {user_message[:500]}\n\n"
+            f"ASSISTANT: {assistant_message[:500]}"
+        )
+        try:
+            resp = llm.invoke([HumanMessage(content=prompt)])
+            raw = getattr(resp, "content", "") or ""
+        except Exception as e:  # noqa: BLE001 — best-effort path
+            emit("title.generation_failed", conversation_id=str(conversation_id), error=str(e))
+            return
+
+        cleaned = raw.strip().strip('"\'').rstrip(".!?,;: ").strip()[:60]
+        if not cleaned:
+            return
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            # Re-check inside the transaction: the user might have set a title
+            # between the earlier read and now.
+            if conv is None or conv.title is not None or conv.title_edited_at is not None:
+                return
+            conv.title = cleaned
+            db.flush()
 ```
 
 - [ ] **Step 3: Run — expect pass (skipped without API key)**
@@ -3355,58 +3567,138 @@ git commit -m "feat(service): astream_turn for token + tool event stream"
 
 ---
 
-## Task 30: Turn metrics persistence
+## Task 30: Turn metrics persistence (with error_class enum)
 
 **Files:**
 - Create: `src/deep_agent/service/metrics.py`
 - Modify: `src/deep_agent/service/agent_service.py`
+- Test: `tests/unit/test_metrics.py`
 
-- [ ] **Step 1: Implement metrics helper**
+The `error_class` column is stored as text in the DB but validated by a Python
+`Enum` at write time (spec §6 taxonomy). This keeps the type narrow without
+incurring a Postgres ENUM migration.
+
+- [ ] **Step 1: Write failing test**
+
+```python
+# tests/unit/test_metrics.py
+import pytest
+from deep_agent.service.metrics import ErrorClass, _validate_error_class
+
+def test_error_class_enum_values():
+    expected = {
+        "llm_rate_limit", "llm_timeout", "llm_other",
+        "e2b_timeout", "e2b_exec_error",
+        "parse_error", "spawn_budget_exhausted", "unknown",
+    }
+    assert {e.value for e in ErrorClass} == expected
+
+def test_validate_accepts_enum_and_string():
+    assert _validate_error_class(None) is None
+    assert _validate_error_class(ErrorClass.LLM_TIMEOUT) == "llm_timeout"
+    assert _validate_error_class("e2b_timeout") == "e2b_timeout"
+
+def test_validate_rejects_unknown_string():
+    with pytest.raises(ValueError):
+        _validate_error_class("not_a_class")
+```
+
+- [ ] **Step 2: Implement metrics helper**
 
 ```python
 # src/deep_agent/service/metrics.py
+from __future__ import annotations
 import uuid
+from enum import Enum
 from deep_agent.db.session import db_session
 from deep_agent.db.models import TurnMetric
+
+
+class ErrorClass(str, Enum):
+    """Pinned taxonomy for turn_metrics.error_class (spec §6)."""
+    LLM_RATE_LIMIT = "llm_rate_limit"
+    LLM_TIMEOUT = "llm_timeout"
+    LLM_OTHER = "llm_other"
+    E2B_TIMEOUT = "e2b_timeout"
+    E2B_EXEC_ERROR = "e2b_exec_error"
+    PARSE_ERROR = "parse_error"
+    SPAWN_BUDGET_EXHAUSTED = "spawn_budget_exhausted"
+    UNKNOWN = "unknown"
+
+
+def _validate_error_class(value: ErrorClass | str | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, ErrorClass):
+        return value.value
+    # Will raise ValueError if `value` isn't a valid enum member.
+    return ErrorClass(value).value
 
 
 def record_turn(
     *, conversation_id: uuid.UUID, model_choice: str, duration_ms: int,
     spawn_count: int, sub_agent_dispatches: int,
     tokens_in: int | None = None, tokens_out: int | None = None,
-    e2b_seconds: float | None = None, error_class: str | None = None,
+    e2b_seconds: float | None = None,
+    error_class: ErrorClass | str | None = None,
 ) -> uuid.UUID:
     turn_id = uuid.uuid4()
+    ec_text = _validate_error_class(error_class)
     with db_session() as db:
         db.add(TurnMetric(
             turn_id=turn_id, conversation_id=conversation_id,
             model_choice=model_choice, duration_ms=duration_ms,
             spawn_count=spawn_count, sub_agent_dispatches=sub_agent_dispatches,
             tokens_in=tokens_in, tokens_out=tokens_out,
-            e2b_seconds=e2b_seconds, error_class=error_class,
+            e2b_seconds=e2b_seconds, error_class=ec_text,
         ))
     return turn_id
 ```
 
-- [ ] **Step 2: Wire into `run_turn` and `astream_turn`**
+- [ ] **Step 3: Run — expect pass**
 
-After computing `trace` in both methods, call:
+Run: `pytest tests/unit/test_metrics.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 4: Wire into `run_turn` and `astream_turn`**
+
+Replace the success-only metric write with a try/except that classifies the
+error before re-raising. Pattern for both methods:
+
 ```python
-from deep_agent.service.metrics import record_turn
-record_turn(
-    conversation_id=conversation_id, model_choice=model_choice,
-    duration_ms=int((time.time() - start) * 1000),
-    spawn_count=spawn_ctrl.count,
-    sub_agent_dispatches=trace.get("sub_agent_dispatches", 0),
-)
-```
-(Add `start = time.time()` at top of `astream_turn`.)
+from deep_agent.service.metrics import record_turn, ErrorClass
 
-- [ ] **Step 3: Commit**
+start = time.time()
+err: ErrorClass | None = None
+try:
+    # ... existing body that builds the agent and invokes/streams it ...
+except TimeoutError as e:
+    err = ErrorClass.LLM_TIMEOUT if "llm" in str(e).lower() else ErrorClass.E2B_TIMEOUT
+    raise
+except Exception:
+    err = ErrorClass.UNKNOWN
+    raise
+finally:
+    record_turn(
+        conversation_id=conversation_id, model_choice=model_choice,
+        duration_ms=int((time.time() - start) * 1000),
+        spawn_count=spawn_ctrl.count if 'spawn_ctrl' in locals() else 0,
+        sub_agent_dispatches=trace.get("sub_agent_dispatches", 0) if 'trace' in locals() else 0,
+        error_class=err,
+    )
+```
+
+Specific exception types from langchain/openai/google/e2b should be mapped to
+the appropriate enum member as they're encountered during implementation. The
+catch-all `Exception → UNKNOWN` is the safety net; a spike in `unknown` rows is
+the signal to extend the taxonomy.
+
+- [ ] **Step 5: Commit**
 
 ```bash
-git add src/deep_agent/service/metrics.py src/deep_agent/service/agent_service.py
-git commit -m "feat(service): turn_metrics persistence"
+git add src/deep_agent/service/metrics.py src/deep_agent/service/agent_service.py \
+        tests/unit/test_metrics.py
+git commit -m "feat(service): turn_metrics with pinned error_class enum"
 ```
 
 ---
@@ -3517,13 +3809,102 @@ git commit -m "feat(observability): structured JSON logs"
 
 ---
 
-## Task 33: Streamlit auth/login
+## Task 33: Streamlit auth/login with signed-cookie persistence
+
+Spec §6 says: bcrypt verify → sign a session token containing `user_id` + expiry → store in `st.session_state` AND in a signed cookie so reloads don't log the user out. We use HMAC-SHA256 over the `SESSION_SECRET` (no new dep) for token signing and `streamlit-cookies-controller` for cookie I/O.
 
 **Files:**
+- Create: `src/deep_agent/auth/session.py` (token sign/verify)
 - Create: `src/deep_agent/ui/__init__.py`
-- Create: `src/deep_agent/ui/auth.py`
+- Create: `src/deep_agent/ui/auth.py` (login gate + cookie wiring)
+- Test: `tests/unit/test_auth_session.py`
 
-- [ ] **Step 1: Implement login gate**
+- [ ] **Step 1: Write failing test for token helpers**
+
+```python
+# tests/unit/test_auth_session.py
+import time
+import pytest
+from deep_agent.auth.session import make_token, verify_token
+
+def test_round_trip(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "test-secret")
+    # reset cached settings
+    import deep_agent.config as cfg; cfg._settings = None
+    tok = make_token(user_id="00000000-0000-0000-0000-000000000001", expires_in_seconds=60)
+    assert verify_token(tok) == "00000000-0000-0000-0000-000000000001"
+
+def test_tampered_token_rejected(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "test-secret")
+    import deep_agent.config as cfg; cfg._settings = None
+    tok = make_token(user_id="u", expires_in_seconds=60)
+    body, sig = tok.split(".", 1)
+    bad = body + "X." + sig
+    assert verify_token(bad) is None
+
+def test_expired_token_rejected(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "test-secret")
+    import deep_agent.config as cfg; cfg._settings = None
+    tok = make_token(user_id="u", expires_in_seconds=-1)
+    assert verify_token(tok) is None
+```
+
+- [ ] **Step 2: Implement token helpers**
+
+```python
+# src/deep_agent/auth/session.py
+from __future__ import annotations
+import base64
+import hashlib
+import hmac
+import json
+import time
+from deep_agent.config import get_settings
+
+
+def _b64encode(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _b64decode(s: str) -> bytes:
+    padded = s + "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(padded.encode())
+
+
+def make_token(*, user_id: str, expires_in_seconds: int | None = None) -> str:
+    s = get_settings()
+    ttl = expires_in_seconds if expires_in_seconds is not None else s.session_cookie_expiry_days * 24 * 3600
+    payload = {"user_id": user_id, "exp": int(time.time()) + ttl}
+    body = _b64encode(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(s.session_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def verify_token(token: str) -> str | None:
+    """Return the user_id if the token is valid (signed correctly + not expired), else None."""
+    s = get_settings()
+    try:
+        body, sig = token.split(".", 1)
+    except ValueError:
+        return None
+    expected = hmac.new(s.session_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        payload = json.loads(_b64decode(body))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if int(payload.get("exp", 0)) < int(time.time()):
+        return None
+    return payload.get("user_id")
+```
+
+- [ ] **Step 3: Run — expect pass**
+
+Run: `pytest tests/unit/test_auth_session.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 4: Implement login gate with cookie persistence**
 
 ```python
 # src/deep_agent/ui/__init__.py
@@ -3531,15 +3912,75 @@ git commit -m "feat(observability): structured JSON logs"
 
 ```python
 # src/deep_agent/ui/auth.py
+from __future__ import annotations
+import uuid
 import streamlit as st
+from streamlit_cookies_controller import CookieController
+from deep_agent.config import get_settings
 from deep_agent.db.session import db_session
+from deep_agent.db.models import User
 from deep_agent.auth.users import verify_user
+from deep_agent.auth.session import make_token, verify_token
+
+
+def _cookies() -> CookieController:
+    # CookieController must be instantiated per-render; it reads from headers.
+    return CookieController()
+
+
+def _load_user_from_cookie() -> dict | None:
+    cookie_name = get_settings().session_cookie_name
+    token = _cookies().get(cookie_name)
+    if not token:
+        return None
+    user_id = verify_token(token)
+    if user_id is None:
+        return None
+    with db_session() as db:
+        user = db.get(User, uuid.UUID(user_id))
+        if user is None:
+            return None
+        return {"id": str(user.id), "email": user.email, "name": user.display_name or user.email}
+
+
+def _set_cookie(user_id: str) -> None:
+    s = get_settings()
+    token = make_token(user_id=user_id)
+    _cookies().set(
+        s.session_cookie_name,
+        token,
+        max_age=s.session_cookie_expiry_days * 24 * 3600,
+        same_site="strict",
+        secure=False,  # set to True behind HTTPS
+    )
+
+
+def _clear_cookie() -> None:
+    _cookies().remove(get_settings().session_cookie_name)
+
+
+def sign_out() -> None:
+    """Call from sidebar 'Sign out' button."""
+    _clear_cookie()
+    st.session_state.clear()
+    st.rerun()
 
 
 def require_login() -> dict:
-    """Renders login form if not authenticated. Returns {'id', 'email', 'name'} on success."""
+    """Renders login form if not authenticated. Returns {'id', 'email', 'name'} on success.
+
+    Source of truth on each render:
+      1. st.session_state['user'] (in-memory, fast path)
+      2. Signed cookie (survives reloads)
+      3. Login form
+    """
     if "user" in st.session_state and st.session_state["user"]:
         return st.session_state["user"]
+
+    cookie_user = _load_user_from_cookie()
+    if cookie_user is not None:
+        st.session_state["user"] = cookie_user
+        return cookie_user
 
     st.title("Deep Agent — Sign in")
     with st.form("login"):
@@ -3552,18 +3993,23 @@ def require_login() -> dict:
             if user is None:
                 st.error("Invalid email or password.")
                 st.stop()
-            st.session_state["user"] = {
+            user_dict = {
                 "id": str(user.id), "email": user.email, "name": user.display_name or user.email,
             }
+            st.session_state["user"] = user_dict
+            _set_cookie(user_dict["id"])
             st.rerun()
     st.stop()
 ```
 
-- [ ] **Step 2: Commit**
+> The sidebar's "Sign out" button (Task 34) should call `sign_out()` instead of `st.session_state.clear(); st.rerun()`. Update Task 34 accordingly during implementation if not already pulled in.
+
+- [ ] **Step 5: Commit**
 
 ```bash
-git add src/deep_agent/ui/__init__.py src/deep_agent/ui/auth.py
-git commit -m "feat(ui): login gate"
+git add src/deep_agent/auth/session.py src/deep_agent/ui/__init__.py \
+        src/deep_agent/ui/auth.py tests/unit/test_auth_session.py
+git commit -m "feat(ui,auth): login gate with HMAC-signed session cookie"
 ```
 
 ---
@@ -3583,6 +4029,7 @@ from sqlalchemy import select, desc
 from deep_agent.db.session import db_session
 from deep_agent.db.models import Conversation
 from deep_agent.db.crud import has_document_chunks
+from deep_agent.ui.auth import sign_out
 
 MODELS = [
     "openai:gpt-4o",
@@ -3611,7 +4058,7 @@ def render_sidebar(user: dict) -> uuid.UUID | None:
     """Returns the selected conversation_id (creates new on first render)."""
     st.sidebar.markdown(f"**{user['name']}**")
     if st.sidebar.button("Sign out"):
-        st.session_state.clear(); st.rerun()
+        sign_out()  # clears session_state AND signed cookie, then reruns
 
     if "active_conv" not in st.session_state:
         st.session_state["active_conv"] = None
