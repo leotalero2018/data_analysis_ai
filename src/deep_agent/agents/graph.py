@@ -88,6 +88,7 @@ def build_agent(
         )
         final_message = result_state["messages"][-1]
         answer = getattr(final_message, "content", "") or ""
+        spawn_ctrl.history[-1]["answer"] = answer
 
         return {
             "spawn_id": descriptor["spawn_id"],

@@ -166,7 +166,7 @@ class AgentService:
                 handle.close()
 
             assistant = result["messages"][-1].content if result.get("messages") else ""
-            trace = {"spawn_history": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
+            trace = {"spawns": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
 
             with db_session() as db:
                 db.add(Message(
@@ -292,7 +292,7 @@ class AgentService:
         finally:
             handle.close()
 
-        trace = {"spawn_history": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
+        trace = {"spawns": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
         with db_session() as db:
             db.add(Message(
                 conversation_id=conversation_id, role="assistant",
