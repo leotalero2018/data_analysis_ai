@@ -291,6 +291,15 @@ class AgentService:
                 raise
         finally:
             handle.close()
+            record_turn(
+                turn_id=turn_id,
+                conversation_id=conversation_id,
+                model_choice=model_choice,
+                duration_ms=int((time.time() - start_stream) * 1000),
+                spawn_count=spawn_ctrl.count if spawn_ctrl is not None else 0,
+                sub_agent_dispatches=trace.get("sub_agent_dispatches", 0),
+                error_class=err,
+            )
 
         trace = {"spawns": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
         with db_session() as db:
@@ -305,16 +314,6 @@ class AgentService:
             llm=llm,
             user_message=user_message,
             assistant_message=final_text,
-        )
-
-        record_turn(
-            turn_id=turn_id,
-            conversation_id=conversation_id,
-            model_choice=model_choice,
-            duration_ms=int((time.time() - start_stream) * 1000),
-            spawn_count=spawn_ctrl.count if spawn_ctrl is not None else 0,
-            sub_agent_dispatches=trace.get("sub_agent_dispatches", 0),
-            error_class=err,
         )
 
         yield {"type": "final", "content": final_text, "trace": trace}

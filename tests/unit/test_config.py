@@ -49,3 +49,18 @@ def test_gemini_only_deploy_allowed(monkeypatch):
     s = Settings(_env_file=None)
     assert s.openai_api_key == ""
     assert s.google_api_key == "g-test"
+
+
+def test_session_cookie_secure_defaults_false(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    s = Settings()
+    assert s.session_cookie_secure is False
+
+
+def test_session_cookie_secure_reads_env(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
+    monkeypatch.setenv("SESSION_COOKIE_SECURE", "true")
+    s = Settings()
+    assert s.session_cookie_secure is True

@@ -16,6 +16,7 @@ class Settings(BaseSettings):
     session_secret: str
     session_cookie_name: str = "deep_agent_session"
     session_cookie_expiry_days: int = 7
+    session_cookie_secure: bool = False  # set True behind HTTPS
 
     default_model: str = "openai:gpt-4o-mini"
     max_spawns_per_turn: int = 5

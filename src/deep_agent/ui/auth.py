@@ -36,7 +36,7 @@ def _set_cookie(user_id: str) -> None:
         token,
         max_age=s.session_cookie_expiry_days * 24 * 3600,
         same_site="strict",
-        secure=False,  # set to True behind HTTPS
+        secure=s.session_cookie_secure,
     )
 
 

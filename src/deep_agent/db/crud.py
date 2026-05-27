@@ -12,7 +12,8 @@ def insert_chunks(
     chunks: list[dict],
     embeddings: list[list[float]],
 ) -> int:
-    assert len(chunks) == len(embeddings)
+    if len(chunks) != len(embeddings):
+        raise ValueError(f"chunks/embeddings length mismatch: {len(chunks)} vs {len(embeddings)}")
     if provider not in ("openai", "gemini"):
         raise ValueError(f"unknown embedding provider: {provider!r}")
     for chunk, emb in zip(chunks, embeddings):

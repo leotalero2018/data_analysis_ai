@@ -522,6 +522,8 @@ Volume mounts: `${FILES_DIR}` for uploaded files; Postgres data volume.
 - **Concurrent shared-state sessions / multi-tenant scaling** — out of scope; revisit if user count grows.
 - **External APM (Sentry, Datadog)** — deferred; Langfuse + structured logs cover v1 needs.
 - **Remote skill fetching / shared skill repo** — deferred; v1 skills are local markdown files curated via PR.
+- **Migrate Gemini embeddings to `google-genai`** — the v1 client uses `google.generativeai`, which Google has deprecated. Functional but emits a `FutureWarning` and risks future breakage. No timeline impact for v1; targeted for v2.
+- **Wire `turn_metrics.sub_agent_dispatches` from the deepagents graph state** — the column exists and is enum-validated, but the live value is currently always 0 because the dispatch count isn't extracted from `agent` state at turn end. `spawn_count` is wired correctly; this is the deepagents-side counterpart.
 
 ---
 
