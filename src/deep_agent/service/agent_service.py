@@ -170,6 +170,94 @@ class AgentService:
 
         return {"assistant": assistant, "trace": trace, "duration_ms": int((time.time() - start) * 1000)}
 
+    async def astream_turn(self, *, conversation_id: uuid.UUID, user_message: str, model_choice: str):
+        """Async-generator that yields events for the UI.
+
+        Event shapes:
+          {"type": "token", "text": "..."}                                  # planner assistant token
+          {"type": "tool_start", "name": "...", "args": {...}}              # tool/sub-agent dispatch
+          {"type": "tool_end",   "name": "...", "output": ...}              # tool result
+          {"type": "final",      "content": "...", "trace": {...}}          # end-of-turn
+
+        Per spec §4: stream planner tokens + dispatch-level events; do NOT
+        stream sub-agent inner tokens in v1.
+        """
+        s = get_settings()
+
+        with db_session() as db:
+            update_conversation_model_choice(
+                db, conversation_id=conversation_id, new_model_choice=model_choice,
+            )
+
+        vfs, uploads = self._prepare_workspace(conversation_id)
+
+        def factory() -> SandboxProtocol:
+            sb = self._sandbox_factory()
+            for local, sbpath in uploads:
+                sb.upload(local, sbpath)
+            return sb
+
+        handle = LazySandboxHandle(factory)
+        llm = resolve_model(model_choice)
+        agent, spawn_ctrl = build_agent(
+            llm=llm, vfs=vfs, sandbox_handle=handle,
+            conversation_id=conversation_id, max_spawns=s.max_spawns_per_turn,
+        )
+
+        checkpointer = self._get_checkpointer()
+        config = {
+            "configurable": {"thread_id": str(conversation_id)},
+            "checkpointer": checkpointer,
+            "recursion_limit": 50,
+        }
+
+        with db_session() as db:
+            db.add(Message(conversation_id=conversation_id, role="user", content=user_message))
+
+        final_text = ""
+        try:
+            async for event in agent.astream_events(
+                {"messages": [{"role": "user", "content": user_message}]},
+                config=config, version="v2",
+            ):
+                kind = event.get("event")
+                if kind == "on_chat_model_stream":
+                    chunk = event.get("data", {}).get("chunk")
+                    if chunk and getattr(chunk, "content", None):
+                        final_text += chunk.content
+                        yield {"type": "token", "text": chunk.content}
+                elif kind == "on_tool_start":
+                    yield {
+                        "type": "tool_start",
+                        "name": event.get("name"),
+                        "args": event.get("data", {}).get("input"),
+                    }
+                elif kind == "on_tool_end":
+                    yield {
+                        "type": "tool_end",
+                        "name": event.get("name"),
+                        "output": event.get("data", {}).get("output"),
+                    }
+        finally:
+            handle.close()
+
+        trace = {"spawn_history": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
+        with db_session() as db:
+            db.add(Message(
+                conversation_id=conversation_id, role="assistant",
+                content=final_text, trace_json=trace,
+            ))
+
+        # Best-effort title generation (same logic as run_turn).
+        self._maybe_generate_title(
+            conversation_id=conversation_id,
+            llm=llm,
+            user_message=user_message,
+            assistant_message=final_text,
+        )
+
+        yield {"type": "final", "content": final_text, "trace": trace}
+
     def _maybe_generate_title(
         self, *, conversation_id: uuid.UUID, llm, user_message: str, assistant_message: str,
     ) -> None:
