@@ -1,24 +1,53 @@
 from __future__ import annotations
+import time
 import uuid
 from pathlib import Path
+from typing import Callable
 from sqlalchemy import select, func
+
+from langgraph.checkpoint.postgres import PostgresSaver
+from psycopg import Connection
+
+from deep_agent.config import get_settings
 from deep_agent.db.session import db_session
-from deep_agent.db.models import File, Conversation
+from deep_agent.db.models import File, Conversation, Message
 from deep_agent.storage.files import (
     save_file, enforce_upload_size, enforce_per_conversation_count,
 )
 from deep_agent.parsers.dispatch import parse_upload
 from deep_agent.embeddings.chunker import chunk_pages
 from deep_agent.embeddings.client import embed_texts
-from deep_agent.db.crud import insert_chunks
+from deep_agent.db.crud import insert_chunks, update_conversation_model_choice
+from deep_agent.tools.files import VirtualFS
+from deep_agent.tools.run_python import LazySandboxHandle
+from deep_agent.sandbox.base import SandboxProtocol
+from deep_agent.llm.factory import resolve_model
+from deep_agent.agents.graph import build_agent
+
+
+def _default_sandbox_factory() -> SandboxProtocol:
+    from deep_agent.sandbox.e2b import E2BSandbox
+    return E2BSandbox()
 
 
 class AgentService:
+    def __init__(self, *, sandbox_factory: Callable[[], SandboxProtocol] | None = None):
+        self._sandbox_factory = sandbox_factory or _default_sandbox_factory
+        self._checkpointer: PostgresSaver | None = None
+        self._checkpoint_conn: Connection | None = None
+
+    def _get_checkpointer(self) -> PostgresSaver:
+        if self._checkpointer is None:
+            self._checkpoint_conn = Connection.connect(
+                get_settings().database_url.replace("+psycopg", ""), autocommit=True
+            )
+            self._checkpointer = PostgresSaver(self._checkpoint_conn)
+            self._checkpointer.setup()
+        return self._checkpointer
+
     def attach_file(
         self, *, conversation_id: uuid.UUID, filename: str, data: bytes, mime: str | None,
     ) -> uuid.UUID:
-        # Pre-write enforcement: file size + per-conversation file count caps
-        # (spec §4 step 2). Reject before anything hits disk or DB.
         enforce_upload_size(len(data))
 
         with db_session() as db:
@@ -34,9 +63,6 @@ class AgentService:
         file_id = uuid.uuid4()
         storage_path = save_file(conversation_id, file_id, filename, data)
 
-        # Post-parse enforcement happens inside parse_upload (PDF pages,
-        # tabular rows). If parsing or a cap raises, roll back the file on
-        # disk so we don't leak orphaned uploads.
         try:
             parsed = parse_upload(storage_path, filename=filename, mime=mime)
         except ValueError:
@@ -71,3 +97,117 @@ class AgentService:
                         embeddings=embeddings,
                     )
         return file_id
+
+    def _prepare_workspace(self, conversation_id: uuid.UUID) -> tuple[VirtualFS, list[tuple[str, str]]]:
+        files_dir = Path(get_settings().files_dir) / str(conversation_id)
+        files_dir.mkdir(parents=True, exist_ok=True)
+        scratch = Path(get_settings().files_dir) / str(conversation_id) / "_scratch"
+        vfs = VirtualFS(files_root=files_dir, scratch_root=scratch)
+
+        uploads: list[tuple[str, str]] = []
+        with db_session() as db:
+            files = db.query(File).filter_by(conversation_id=conversation_id).all()
+            for f in files:
+                uploads.append((f.storage_path, f"/data/{f.filename}"))
+        return vfs, uploads
+
+    def run_turn(self, *, conversation_id: uuid.UUID, user_message: str, model_choice: str) -> dict:
+        start = time.time()
+        s = get_settings()
+
+        # Persist + validate model_choice. Raises CrossProviderLocked if this
+        # turn would cross providers and the conversation already has chunks.
+        with db_session() as db:
+            update_conversation_model_choice(
+                db, conversation_id=conversation_id, new_model_choice=model_choice,
+            )
+
+        vfs, uploads = self._prepare_workspace(conversation_id)
+
+        def factory() -> SandboxProtocol:
+            sb = self._sandbox_factory()
+            for local, sbpath in uploads:
+                sb.upload(local, sbpath)
+            return sb
+
+        handle = LazySandboxHandle(factory)
+        llm = resolve_model(model_choice)
+        agent, spawn_ctrl = build_agent(
+            llm=llm, vfs=vfs, sandbox_handle=handle,
+            conversation_id=conversation_id, max_spawns=s.max_spawns_per_turn,
+        )
+
+        checkpointer = self._get_checkpointer()
+        config = {"configurable": {"thread_id": str(conversation_id)}}
+
+        with db_session() as db:
+            db.add(Message(conversation_id=conversation_id, role="user", content=user_message))
+
+        try:
+            result = agent.invoke(
+                {"messages": [{"role": "user", "content": user_message}]},
+                config={**config, "checkpointer": checkpointer, "recursion_limit": 50},
+            )
+        finally:
+            handle.close()
+
+        assistant = result["messages"][-1].content if result.get("messages") else ""
+        trace = {"spawn_history": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
+
+        with db_session() as db:
+            db.add(Message(
+                conversation_id=conversation_id, role="assistant",
+                content=assistant, trace_json=trace,
+            ))
+
+        # Opportunistic title auto-generation. Best-effort; never fails the turn.
+        self._maybe_generate_title(
+            conversation_id=conversation_id,
+            llm=llm,
+            user_message=user_message,
+            assistant_message=assistant,
+        )
+
+        return {"assistant": assistant, "trace": trace, "duration_ms": int((time.time() - start) * 1000)}
+
+    def _maybe_generate_title(
+        self, *, conversation_id: uuid.UUID, llm, user_message: str, assistant_message: str,
+    ) -> None:
+        from langchain_core.messages import HumanMessage
+
+        # Optional structured logger — may not exist until Task 32 (observability.logs).
+        try:
+            from deep_agent.observability.logs import emit as _emit
+        except ImportError:
+            def _emit(event: str, **fields) -> None:
+                pass
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            if conv is None:
+                return
+            if conv.title is not None or conv.title_edited_at is not None:
+                return
+
+        prompt = (
+            "Summarize this exchange in <=6 words. No quotes. No trailing punctuation.\n\n"
+            f"USER: {user_message[:500]}\n\n"
+            f"ASSISTANT: {assistant_message[:500]}"
+        )
+        try:
+            resp = llm.invoke([HumanMessage(content=prompt)])
+            raw = getattr(resp, "content", "") or ""
+        except Exception as e:  # noqa: BLE001 — best-effort path
+            _emit("title.generation_failed", conversation_id=str(conversation_id), error=str(e))
+            return
+
+        cleaned = raw.strip().strip('"\'').rstrip(".!?,;: ").strip()[:60]
+        if not cleaned:
+            return
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            if conv is None or conv.title is not None or conv.title_edited_at is not None:
+                return
+            conv.title = cleaned
+            db.flush()
