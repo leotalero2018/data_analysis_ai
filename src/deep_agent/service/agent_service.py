@@ -23,6 +23,7 @@ from deep_agent.tools.run_python import LazySandboxHandle
 from deep_agent.sandbox.base import SandboxProtocol
 from deep_agent.llm.factory import resolve_model
 from deep_agent.agents.graph import build_agent
+from deep_agent.service.metrics import record_turn, ErrorClass
 
 
 def _default_sandbox_factory() -> SandboxProtocol:
@@ -122,53 +123,73 @@ class AgentService:
                 db, conversation_id=conversation_id, new_model_choice=model_choice,
             )
 
-        vfs, uploads = self._prepare_workspace(conversation_id)
-
-        def factory() -> SandboxProtocol:
-            sb = self._sandbox_factory()
-            for local, sbpath in uploads:
-                sb.upload(local, sbpath)
-            return sb
-
-        handle = LazySandboxHandle(factory)
-        llm = resolve_model(model_choice)
-        agent, spawn_ctrl = build_agent(
-            llm=llm, vfs=vfs, sandbox_handle=handle,
-            conversation_id=conversation_id, max_spawns=s.max_spawns_per_turn,
-        )
-
-        checkpointer = self._get_checkpointer()
-        config = {"configurable": {"thread_id": str(conversation_id)}}
-
-        with db_session() as db:
-            db.add(Message(conversation_id=conversation_id, role="user", content=user_message))
-
+        err: ErrorClass | None = None
+        spawn_ctrl = None
+        trace: dict = {}
         try:
-            result = agent.invoke(
-                {"messages": [{"role": "user", "content": user_message}]},
-                config={**config, "checkpointer": checkpointer, "recursion_limit": 50},
+            vfs, uploads = self._prepare_workspace(conversation_id)
+
+            def factory() -> SandboxProtocol:
+                sb = self._sandbox_factory()
+                for local, sbpath in uploads:
+                    sb.upload(local, sbpath)
+                return sb
+
+            handle = LazySandboxHandle(factory)
+            llm = resolve_model(model_choice)
+            agent, spawn_ctrl = build_agent(
+                llm=llm, vfs=vfs, sandbox_handle=handle,
+                conversation_id=conversation_id, max_spawns=s.max_spawns_per_turn,
             )
+
+            checkpointer = self._get_checkpointer()
+            config = {"configurable": {"thread_id": str(conversation_id)}}
+
+            with db_session() as db:
+                db.add(Message(conversation_id=conversation_id, role="user", content=user_message))
+
+            try:
+                result = agent.invoke(
+                    {"messages": [{"role": "user", "content": user_message}]},
+                    config={**config, "checkpointer": checkpointer, "recursion_limit": 50},
+                )
+            finally:
+                handle.close()
+
+            assistant = result["messages"][-1].content if result.get("messages") else ""
+            trace = {"spawn_history": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
+
+            with db_session() as db:
+                db.add(Message(
+                    conversation_id=conversation_id, role="assistant",
+                    content=assistant, trace_json=trace,
+                ))
+
+            # Opportunistic title auto-generation. Best-effort; never fails the turn.
+            self._maybe_generate_title(
+                conversation_id=conversation_id,
+                llm=llm,
+                user_message=user_message,
+                assistant_message=assistant,
+            )
+
+            return {"assistant": assistant, "trace": trace, "duration_ms": int((time.time() - start) * 1000)}
+
+        except TimeoutError as exc:
+            err = ErrorClass.LLM_TIMEOUT if "llm" in str(exc).lower() else ErrorClass.E2B_TIMEOUT
+            raise
+        except Exception:
+            err = ErrorClass.UNKNOWN
+            raise
         finally:
-            handle.close()
-
-        assistant = result["messages"][-1].content if result.get("messages") else ""
-        trace = {"spawn_history": spawn_ctrl.history, "spawn_count": spawn_ctrl.count}
-
-        with db_session() as db:
-            db.add(Message(
-                conversation_id=conversation_id, role="assistant",
-                content=assistant, trace_json=trace,
-            ))
-
-        # Opportunistic title auto-generation. Best-effort; never fails the turn.
-        self._maybe_generate_title(
-            conversation_id=conversation_id,
-            llm=llm,
-            user_message=user_message,
-            assistant_message=assistant,
-        )
-
-        return {"assistant": assistant, "trace": trace, "duration_ms": int((time.time() - start) * 1000)}
+            record_turn(
+                conversation_id=conversation_id,
+                model_choice=model_choice,
+                duration_ms=int((time.time() - start) * 1000),
+                spawn_count=spawn_ctrl.count if spawn_ctrl is not None else 0,
+                sub_agent_dispatches=trace.get("sub_agent_dispatches", 0),
+                error_class=err,
+            )
 
     async def astream_turn(self, *, conversation_id: uuid.UUID, user_message: str, model_choice: str):
         """Async-generator that yields events for the UI.
@@ -188,6 +209,11 @@ class AgentService:
             update_conversation_model_choice(
                 db, conversation_id=conversation_id, new_model_choice=model_choice,
             )
+
+        start_stream = time.time()
+        err: ErrorClass | None = None
+        spawn_ctrl = None  # noqa: F841 — set below, used in finally
+        trace: dict = {}
 
         vfs, uploads = self._prepare_workspace(conversation_id)
 
@@ -216,28 +242,35 @@ class AgentService:
 
         final_text = ""
         try:
-            async for event in agent.astream_events(
-                {"messages": [{"role": "user", "content": user_message}]},
-                config=config, version="v2",
-            ):
-                kind = event.get("event")
-                if kind == "on_chat_model_stream":
-                    chunk = event.get("data", {}).get("chunk")
-                    if chunk and getattr(chunk, "content", None):
-                        final_text += chunk.content
-                        yield {"type": "token", "text": chunk.content}
-                elif kind == "on_tool_start":
-                    yield {
-                        "type": "tool_start",
-                        "name": event.get("name"),
-                        "args": event.get("data", {}).get("input"),
-                    }
-                elif kind == "on_tool_end":
-                    yield {
-                        "type": "tool_end",
-                        "name": event.get("name"),
-                        "output": event.get("data", {}).get("output"),
-                    }
+            try:
+                async for event in agent.astream_events(
+                    {"messages": [{"role": "user", "content": user_message}]},
+                    config=config, version="v2",
+                ):
+                    kind = event.get("event")
+                    if kind == "on_chat_model_stream":
+                        chunk = event.get("data", {}).get("chunk")
+                        if chunk and getattr(chunk, "content", None):
+                            final_text += chunk.content
+                            yield {"type": "token", "text": chunk.content}
+                    elif kind == "on_tool_start":
+                        yield {
+                            "type": "tool_start",
+                            "name": event.get("name"),
+                            "args": event.get("data", {}).get("input"),
+                        }
+                    elif kind == "on_tool_end":
+                        yield {
+                            "type": "tool_end",
+                            "name": event.get("name"),
+                            "output": event.get("data", {}).get("output"),
+                        }
+            except TimeoutError as exc:
+                err = ErrorClass.LLM_TIMEOUT if "llm" in str(exc).lower() else ErrorClass.E2B_TIMEOUT
+                raise
+            except Exception:
+                err = ErrorClass.UNKNOWN
+                raise
         finally:
             handle.close()
 
@@ -254,6 +287,15 @@ class AgentService:
             llm=llm,
             user_message=user_message,
             assistant_message=final_text,
+        )
+
+        record_turn(
+            conversation_id=conversation_id,
+            model_choice=model_choice,
+            duration_ms=int((time.time() - start_stream) * 1000),
+            spawn_count=spawn_ctrl.count if spawn_ctrl is not None else 0,
+            sub_agent_dispatches=trace.get("sub_agent_dispatches", 0),
+            error_class=err,
         )
 
         yield {"type": "final", "content": final_text, "trace": trace}
