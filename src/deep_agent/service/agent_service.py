@@ -24,6 +24,7 @@ from deep_agent.sandbox.base import SandboxProtocol
 from deep_agent.llm.factory import resolve_model
 from deep_agent.agents.graph import build_agent
 from deep_agent.service.metrics import record_turn, ErrorClass
+from deep_agent.observability.langfuse import langfuse_handler
 
 
 def _default_sandbox_factory() -> SandboxProtocol:
@@ -123,6 +124,7 @@ class AgentService:
                 db, conversation_id=conversation_id, new_model_choice=model_choice,
             )
 
+        turn_id = uuid.uuid4()
         err: ErrorClass | None = None
         spawn_ctrl = None
         trace: dict = {}
@@ -144,6 +146,13 @@ class AgentService:
 
             checkpointer = self._get_checkpointer()
             config = {"configurable": {"thread_id": str(conversation_id)}}
+            cb = langfuse_handler(
+                user_id=None,
+                conversation_id=conversation_id,
+                turn_id=turn_id,
+                model_choice=model_choice,
+            )
+            config_with_cb = {**config, "callbacks": [cb] if cb else []}
 
             with db_session() as db:
                 db.add(Message(conversation_id=conversation_id, role="user", content=user_message))
@@ -151,7 +160,7 @@ class AgentService:
             try:
                 result = agent.invoke(
                     {"messages": [{"role": "user", "content": user_message}]},
-                    config={**config, "checkpointer": checkpointer, "recursion_limit": 50},
+                    config={**config_with_cb, "checkpointer": checkpointer, "recursion_limit": 50},
                 )
             finally:
                 handle.close()
@@ -183,6 +192,7 @@ class AgentService:
             raise
         finally:
             record_turn(
+                turn_id=turn_id,
                 conversation_id=conversation_id,
                 model_choice=model_choice,
                 duration_ms=int((time.time() - start) * 1000),
@@ -210,6 +220,7 @@ class AgentService:
                 db, conversation_id=conversation_id, new_model_choice=model_choice,
             )
 
+        turn_id = uuid.uuid4()
         start_stream = time.time()
         err: ErrorClass | None = None
         spawn_ctrl = None  # noqa: F841 — set below, used in finally
@@ -236,6 +247,13 @@ class AgentService:
             "checkpointer": checkpointer,
             "recursion_limit": 50,
         }
+        cb = langfuse_handler(
+            user_id=None,
+            conversation_id=conversation_id,
+            turn_id=turn_id,
+            model_choice=model_choice,
+        )
+        config_with_cb = {**config, "callbacks": [cb] if cb else []}
 
         with db_session() as db:
             db.add(Message(conversation_id=conversation_id, role="user", content=user_message))
@@ -245,7 +263,7 @@ class AgentService:
             try:
                 async for event in agent.astream_events(
                     {"messages": [{"role": "user", "content": user_message}]},
-                    config=config, version="v2",
+                    config=config_with_cb, version="v2",
                 ):
                     kind = event.get("event")
                     if kind == "on_chat_model_stream":
@@ -290,6 +308,7 @@ class AgentService:
         )
 
         record_turn(
+            turn_id=turn_id,
             conversation_id=conversation_id,
             model_choice=model_choice,
             duration_ms=int((time.time() - start_stream) * 1000),

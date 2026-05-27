@@ -31,8 +31,10 @@ def record_turn(
     tokens_in: int | None = None, tokens_out: int | None = None,
     e2b_seconds: float | None = None,
     error_class: ErrorClass | str | None = None,
+    turn_id: uuid.UUID | None = None,
 ) -> uuid.UUID:
-    turn_id = uuid.uuid4()
+    if turn_id is None:
+        turn_id = uuid.uuid4()
     ec_text = _validate_error_class(error_class)
     with db_session() as db:
         db.add(TurnMetric(
