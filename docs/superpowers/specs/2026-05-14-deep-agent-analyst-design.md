@@ -1,8 +1,10 @@
 # Deep Agent Analyst — Design
 
-**Date:** 2026-05-14
-**Status:** Draft (pending user review)
+**Date:** 2026-05-14 (revised 2026-05-21)
+**Status:** Revised draft — pending final user review
 **Owner:** leonardo.talero@kiwicredito.com
+
+> **Revision 2026-05-21:** Resolved 13 gaps flagged during spec review. Affects §2 (concurrency), §3.5 (skill return shape, spawn budget rationale), §4 (sub-agent streaming, E2B file re-upload, upload caps), §5 (embeddings schema, title generation), §6 (retry semantics, error taxonomy, auth library, Langfuse PII), §8 (dependencies, env vars), §9 (closed items).
 
 ---
 
@@ -75,7 +77,17 @@ A multi-agent data analysis system built on LangGraph's `deepagents` framework, 
 - **Sub-agent registry** — Python dict in `agents.py` mapping role name → `{prompt, tools, model_override}`. Adding a new specialist = adding an entry. The planner uses deepagents' built-in dispatch plus a generic `spawn_specialist(role, prompt)` tool for dynamic ad-hoc agents.
 - **Tool layer** — file-reader (PDF, Word, CSV, JSON), E2B code executor, document chunk/search.
 - **Persistence** — Postgres for users/conversations/messages/file metadata; LangGraph's `PostgresSaver` for agent checkpoints (same DB); local filesystem (or volume mount) for uploaded raw files keyed by `conversation_id`.
-- **Auth** — `streamlit-authenticator` for email/password against the `users` table. Single sign-in form.
+- **Auth** — custom email/password helper against the `users` table. Bcrypt hash verification, signed session token in `st.session_state` plus a signed cookie via `streamlit-cookies-controller` for persistence across reloads. ~150 LOC; no third-party auth library.
+
+### Concurrency model
+
+Streamlit runs a single Python process that serves multiple users and tabs. To keep correctness simple, **every turn is independently constructed**:
+
+- `AgentService.run_turn()` is stateless across turns. Each call builds a fresh deepagents graph, opens its own E2B sandbox keyed on `turn_id`, and discards both at turn end.
+- Shared state is read-only only: the settings cache (`get_settings()`), the SQLAlchemy engine, and the embeddings client. No mutable globals.
+- No locking between turns of the same conversation — LangGraph's `PostgresSaver` provides the conversation thread continuity via `thread_id = conversation_id`.
+
+Per-turn construction costs a small overhead (~50–200ms) but eliminates whole classes of cross-user bugs we'd otherwise have to design around.
 
 ---
 
@@ -101,11 +113,13 @@ spawn_specialist(role_name: str, system_prompt: str, allowed_tools: list[str]) -
 
 When the planner sees a task that doesn't match a registered specialist (e.g., "translate this contract clause to Spanish legal terms"), it spawns an ad-hoc sub-agent with a tailored prompt and a chosen subset of the global tool registry. The ad-hoc agent runs in its own context, returns a result, and is discarded.
 
+**Implementation note.** `deepagents` 0.0.5 registers its `subagents` list at graph-build time and has no runtime-spawn API. To honor the spec's "runs in its own context, returns a result" semantics, `spawn_specialist` does NOT route through deepagents' own sub-agent dispatch. Instead, the tool function builds a one-shot `langgraph.prebuilt.create_react_agent` inline with the requested system prompt and the allowlisted subset of the global tool registry, invokes it to completion using the same LLM and Langfuse callback as the planner, and returns the final assistant message text as the tool result. The react agent and its state are discarded at the end of the tool call. From the planner's perspective the call looks like any other tool call; from a tracing perspective the inner work appears as nested spans under the `spawn_specialist` tool call in Langfuse and as an entry in `messages.trace_json`.
+
 ### Guardrails on dynamic spawning
 
 1. **Tool allowlist** — `allowed_tools` must be drawn from the global registry. Invented tool names → spawn fails with a clear error.
 2. **No recursive spawning** — ad-hoc sub-agents cannot themselves call `spawn_specialist`. Only the main planner can.
-3. **Depth/count limit** — max **5 spawns per user turn**. After the cap, the planner gets `spawn budget exhausted` and must finish with what it has.
+3. **Depth/count limit** — max **5 spawns per user turn** (`MAX_SPAWNS_PER_TURN`, configurable). Tunable; 5 is enough headroom for typical multi-doc syntheses without runaway costs. After the cap, the planner gets `spawn budget exhausted` and must finish with what it has.
 4. **Logging** — every spawn writes role/prompt/tools/result to the `messages.trace_json` column.
 
 ### Planner loop (deepagents native)
@@ -154,8 +168,9 @@ list_skills() -> list[{name: str, description: str}]
     Cheap; safe to call at the start of any task.
 
 load_skill(name: str) -> str
-    Returns the skill's markdown body. Agent reads it and incorporates
-    guidance into its next reasoning step.
+    Returns the skill's markdown body with frontmatter stripped. Agent reads
+    it and incorporates guidance into its next reasoning step. If the agent
+    wants to reconsider which skill to load, it calls list_skills() again.
 ```
 
 Both tools are added to the global tool registry. Every registered sub-agent gets them by default. The `spawn_specialist` allowlist may include them (and the planner is encouraged to include them for any non-trivial spawn).
@@ -200,12 +215,13 @@ We could, but:
 ### Upload flow
 
 1. User drops a file in the chat composer. Streamlit captures bytes.
-2. `AgentService.attach_file(conversation_id, file)` writes raw bytes to `{FILES_DIR}/{conversation_id}/{file_id}__{filename}` and a row to the `files` table.
-3. A lightweight parse step (synchronous on upload, **not** at chat time):
-   - **PDF/Word** → extract text + page index → store as a sidecar `.txt` + chunked into `document_chunks` table with embeddings (so `search_chunks` works later).
-   - **CSV/Excel/JSON** → no parsing; agent loads directly via pandas in the sandbox.
-   - **Sidecar `.meta.json`** per file with type, schema hint (CSV columns + dtypes), row count.
-4. UI shows the file as an attached chip on the next message.
+2. **Size pre-check** before write. If the upload exceeds `MAX_FILE_MB` (default 25), the conversation already has `MAX_FILES_PER_CONV` (default 20) files, or the type isn't supported, reject inline. Nothing is written to disk or DB.
+3. `AgentService.attach_file(conversation_id, file)` writes raw bytes to `{FILES_DIR}/{conversation_id}/{file_id}__{filename}` and a row to the `files` table.
+4. A lightweight parse step (synchronous on upload, **not** at chat time):
+   - **PDF/Word** → extract text + page index → store as a sidecar `.txt` + chunked into `document_chunks` with embeddings (provider determined by the conversation's `embedding_provider`; see §5). PDF cap: `MAX_PDF_PAGES` (default 500). Over-cap → reject with inline error and roll back the DB row + file.
+   - **CSV/Excel/JSON** → no parsing into chunks; agent loads directly via pandas in the sandbox. Row cap: `MAX_TABULAR_ROWS` (default 1,000,000). Over-cap → reject with inline error.
+   - **Sidecar `.meta.json`** per file with type, schema hint (CSV columns + dtypes), row count, page count.
+5. UI shows the file as an attached chip on the next message.
 
 ### Chat turn flow
 
@@ -215,18 +231,23 @@ We could, but:
    - Resolves LLM (`ChatOpenAI` or `ChatGoogleGenerativeAI`) from `model_choice`.
    - Builds the deepagents graph with registered sub-agents + `spawn_specialist` tool.
    - Mounts attached files into the agent's virtual filesystem as read-only paths `/files/{filename}`.
-   - Streams events from `graph.astream(..., stream_mode="messages")`.
-3. Each streamed token / tool call / sub-agent dispatch is yielded to Streamlit:
-   - Assistant tokens → main chat bubble.
-   - Tool calls / sub-agent dispatch → collapsible "Thinking" panels under the bubble.
+   - Streams events from `graph.astream(...)` in dual mode: `updates` for dispatch-level events from every node, plus `messages` filtered to the planner node only for token-by-token assistant output.
+3. Sub-agent inner tokens are NOT streamed in v1 (see §9). Events yielded to Streamlit:
+   - Planner assistant tokens → main chat bubble (token stream).
+   - Sub-agent dispatch event → row in collapsible "Thinking" panel: `dispatching document_analyst…`.
+   - Tool call event → row: `tool: search_chunks(query="…")`.
+   - Tool result event → row: `→ 4 chunks returned`.
+   - Spawn event → row: `spawn_specialist(role="legal_translator")`.
+   - Sub-agent done event → row: `document_analyst done (12.4s, 3 tool calls)`.
    - Charts (matplotlib/plotly figures from E2B) → `st.image` / `st.plotly_chart` inline.
+   The user always sees forward progress; they just don't see the sub-agent's word-by-word reasoning in v1.
 4. On final response, the assistant message + full trace (sub-agent calls, tool calls, spawn events) persists to `messages` with a `trace_json` column.
 
 ### E2B sandbox lifecycle (per turn, lazy-create)
 
 - Sandbox spins up **only on the first `run_python` call** in a turn; turns that never touch code never create a sandbox.
-- Sandbox torn down at turn end.
-- Attached files uploaded to sandbox at `/data/`.
+- Sandbox torn down at turn end. Per-turn isolation is intentional (see §2 concurrency).
+- Attached files uploaded to sandbox at `/data/` on sandbox start. **No cross-turn caching in v1** — every code-touching turn re-uploads. With the 25 MB/file and 20 files/conv caps, worst-case re-upload is bounded at ~500 MB and adds 1–3s of overhead per code-touching turn. Acceptable for v1; revisit if it bites.
 - Agent's pandas code reads from `/data/`, writes outputs (charts as PNG, tables as JSON) to `/out/`. AgentService collects `/out/` and surfaces results to the UI.
 - **Hard caps:** 60s per code execution, 5 minutes per turn.
 
@@ -252,13 +273,15 @@ users
   created_at    timestamptz default now()
 
 conversations
-  id            uuid pk
-  user_id       uuid fk -> users.id
-  title         text                     -- auto-generated, editable
-  model_choice  text not null            -- 'openai:gpt-4o' | 'gemini:1.5-pro' | ...
-  created_at    timestamptz default now()
-  updated_at    timestamptz default now()
-  archived_at   timestamptz null
+  id                 uuid pk
+  user_id            uuid fk -> users.id
+  title              text                -- null until first assistant turn; then auto-generated, editable
+  title_edited_at    timestamptz null    -- set on manual edit; blocks auto-generator overwrites
+  model_choice       text not null       -- 'openai:gpt-4o' | 'gemini:1.5-pro' | ...
+  embedding_provider text not null       -- 'openai' | 'gemini' — locked at create from model_choice
+  created_at         timestamptz default now()
+  updated_at         timestamptz default now()
+  archived_at        timestamptz null
 
 messages
   id              uuid pk
@@ -279,13 +302,18 @@ files
   created_at      timestamptz default now()
 
 document_chunks
-  id          uuid pk
-  file_id     uuid fk -> files.id
-  chunk_index int
-  text        text not null
-  embedding   vector(1536)               -- pgvector; OpenAI text-embedding-3-small
-  page        int
-  created_at  timestamptz default now()
+  id                 uuid pk
+  file_id            uuid fk -> files.id
+  chunk_index        int
+  text               text not null
+  embedding_provider text not null       -- 'openai' | 'gemini'
+  embedding_oai      vector(1536) null   -- OpenAI text-embedding-3-small
+  embedding_gem      vector(768)  null   -- Gemini text-embedding-004
+  -- CHECK: exactly one of embedding_oai / embedding_gem is non-null,
+  --        and the populated column matches embedding_provider
+  --        ('openai' → embedding_oai, 'gemini' → embedding_gem).
+  page               int
+  created_at         timestamptz default now()
 
 turn_metrics
   turn_id              uuid pk
@@ -308,8 +336,25 @@ turn_metrics
 **Indexes:**
 - `messages (conversation_id, created_at)`
 - `files (conversation_id)`
-- `document_chunks (file_id)` + `ivfflat` on `embedding` for cosine similarity
+- `document_chunks (file_id)`
+- Partial `ivfflat` on `embedding_oai` (cosine), `WHERE embedding_oai IS NOT NULL`
+- Partial `ivfflat` on `embedding_gem` (cosine), `WHERE embedding_gem IS NOT NULL`
 - `conversations (user_id, updated_at desc)` for sidebar list
+
+**Embedding provider locking:**
+
+- `conversations.embedding_provider` is set at conversation create, derived from the provider half of `model_choice` (`openai:*` → `openai`, `gemini:*` → `gemini`).
+- The chat `model_choice` can be edited within the same provider (e.g. `openai:gpt-4o` ↔ `openai:gpt-4o-mini`) at any time.
+- Cross-provider swap (`openai:*` ↔ `gemini:*`) is **blocked while the conversation has any `document_chunks` rows**, because chunks already embedded in one provider's space can't be queried with the other. If the user deletes every file in the conversation (cascading chunks), cross-provider swap re-opens.
+- An OpenAI-only deployment never needs `GOOGLE_API_KEY`; a Gemini-only deployment never needs `OPENAI_API_KEY`. Mixed deployments need both. This is documented in §8 and `.env.example`.
+
+**Title auto-generation:**
+
+- `conversations.title` is `null` until the first assistant turn completes successfully.
+- After that turn, AgentService makes a cheap LLM call against the conversation's `model_choice` with a fixed prompt: `Summarize this exchange in <=6 words. No quotes. No trailing punctuation.` The response is trimmed and saved as `title`.
+- Sidebar shows `New conversation` while `title IS NULL`.
+- Users can edit the title inline in the sidebar; manual edits set `title_edited_at` (a timestamptz column) so the auto-generator never overwrites a user edit.
+- If the title-generation LLM call fails (rate limit, timeout, garbage output), the title stays `null` and the sidebar keeps showing `New conversation`. The failure is logged but does not surface to the user — title generation is opportunistic, not load-bearing. After every subsequent successful assistant turn, AgentService retries iff `title IS NULL AND title_edited_at IS NULL`.
 
 **File storage on disk:**
 
@@ -336,22 +381,36 @@ ${FILES_DIR}/
 
 ### Auth (light, internal team)
 
-- `streamlit-authenticator` with email/password against the `users` table. Bcrypt hashes.
+- Custom email/password helper against the `users` table — no third-party auth library. `streamlit-authenticator` was considered but its YAML-config model clashed with DB-backed credentials; rolling our own is ~150 LOC and avoids an alpha dependency.
+- **Flow:** Streamlit form → bcrypt verify against `users.password_hash` → sign a session token containing `user_id` + expiry → store in `st.session_state` AND in a signed cookie via `streamlit-cookies-controller` so reloads don't log the user out.
 - **Invite-only** in v1: admin runs `add_user.py` CLI to create accounts. No public registration.
-- Session cookie holds `user_id`; every `AgentService` call requires it and scopes all DB queries by `user_id`. A user cannot load another user's conversation even by guessing the UUID.
-- SSO (Google Workspace OAuth) is a future-friendly hook but **out of v1 scope**.
+- Every `AgentService` call requires a `user_id` and scopes all DB queries by it. A user cannot load another user's conversation even by guessing the UUID.
+- No MFA, no forgot-password, no SSO in v1. SSO (Google Workspace OAuth) is a future-friendly hook but **out of v1 scope**.
 
 ### Error handling — boundaries, not blankets
 
 | Failure surface | Behavior |
 |-----------------|----------|
-| LLM API errors (rate limit, 5xx, timeout) | Caught in `AgentService.run_turn`, surfaced to user as chat-level error. Conversation state preserved; partial turn rolled back so user can retry without a phantom assistant message. |
+| LLM API errors (rate limit, 5xx, timeout) | Caught in `AgentService.run_turn`. **No assistant message row is written.** A `turn_metrics` row is written with `error_class` (see taxonomy below). The failed LangGraph checkpoint stays (helps debugging via Langfuse); the conversation thread continues with the next user message. UI surfaces the error inline so the user can re-type or rephrase. No checkpoint surgery. |
 | E2B sandbox errors (code threw, timeout, OOM) | Returned to the agent as a tool error, not the user. Agent sees traceback and decides whether to retry or report failure. Hard caps (60s/exec, 5min/turn) bound worst case. |
 | File parse errors at upload | User gets immediate inline error on the upload chip; file is rejected before reaching the agent. No silent corruption. |
 | Spawn budget exhaustion | Returned to planner as tool error string; planner finishes with what it has and trace records `spawn_budget_exhausted: true`. |
 | DB errors | Bubble up. Streamlit shows generic error page; logged with full context. Not retried. |
 
 **No catch-and-ignore.** Everything caught is either handled with a specific recovery or re-raised. No silent failures.
+
+**`turn_metrics.error_class` taxonomy.** Pinned enum stored as text, validated by a Python `Enum` at write time:
+
+| Class                     | When |
+|---------------------------|------|
+| `llm_rate_limit`          | 429 from OpenAI/Gemini |
+| `llm_timeout`             | LLM call exceeded its timeout |
+| `llm_other`               | Any other 4xx/5xx from the LLM provider |
+| `e2b_timeout`             | Code execution exceeded 60s or turn exceeded 5min |
+| `e2b_exec_error`          | Code threw / OOM / sandbox crash |
+| `parse_error`             | File parsing failed (only at upload time; runtime parse errors bubble to the agent as tool errors) |
+| `spawn_budget_exhausted`  | Planner hit the per-turn spawn cap |
+| `unknown`                 | Catch-all; should be rare and a signal to extend the enum |
 
 ### Observability — Langfuse Cloud
 
@@ -360,6 +419,8 @@ ${FILES_DIR}/
 - **Trace metadata:** every trace tagged with `user_id`, `conversation_id`, `turn_id`, `model_choice` — filterable in the Langfuse UI.
 - **Local `turn_metrics` table stays.** It's our durable, queryable record in our own DB (independent of Langfuse uptime/retention); Langfuse is the rich UX for debugging individual turns. Both, not either-or.
 - **Structured logs to stdout (JSON)** for: turn start, sub-agent dispatch, spawn event, tool call, tool result, turn end. Tagged with `user_id`, `conversation_id`, `turn_id`.
+
+**Data residency / PII.** Langfuse Cloud receives the full payload of every traced node: user messages, assistant tokens, chunk excerpts that appear in `search_chunks` results, and E2B code + output. **v1 is internal-team-only and does not perform redaction.** Do not upload data that is subject to GDPR Article 9 (special categories), PCI-DSS scope, or any contractual data-locality restriction. If we later need to handle such data, options are: self-host Langfuse, or add a pre-export redaction hook. Both are out of v1 scope but called out here so the constraint is visible.
 
 ---
 
@@ -410,8 +471,12 @@ ${FILES_DIR}/
 
 **Env vars (`.env`):**
 ```
-OPENAI_API_KEY=...
-GOOGLE_API_KEY=...
+# LLM providers — set the one(s) you intend to use.
+# At least one must be set; setting both enables mixed deployment.
+OPENAI_API_KEY=...                       # required for OpenAI chat + OpenAI embeddings
+GOOGLE_API_KEY=...                       # required for Gemini chat + Gemini embeddings
+
+# Infrastructure
 E2B_API_KEY=...
 LANGFUSE_PUBLIC_KEY=...
 LANGFUSE_SECRET_KEY=...
@@ -419,7 +484,26 @@ LANGFUSE_HOST=https://cloud.langfuse.com
 DATABASE_URL=postgres://...
 FILES_DIR=/var/app/files
 SESSION_SECRET=...
+
+# Tunables (defaults shown)
+MAX_SPAWNS_PER_TURN=5
+E2B_EXEC_TIMEOUT_SECONDS=60
+TURN_TIMEOUT_SECONDS=300
+MAX_FILE_MB=25
+MAX_PDF_PAGES=500
+MAX_TABULAR_ROWS=1000000
+MAX_FILES_PER_CONV=20
 ```
+
+**Provider key requirements:**
+- App startup validates that at least one of `OPENAI_API_KEY` / `GOOGLE_API_KEY` is set. If only one is set, the model picker hides the other provider's options.
+- Embeddings always use the provider matching the conversation's locked `embedding_provider` (see §5). No silent cross-provider fallback.
+
+**Dependency pinning:**
+- `deepagents==0.0.5` — exact pin. The library is alpha; minor versions break silently. Bump intentionally with a smoke test.
+- `langgraph>=0.2.50` — range OK; library is more mature.
+- `streamlit-authenticator` is **removed** (see §6 auth).
+- `streamlit-cookies-controller` added for signed cookie storage.
 
 Volume mounts: `${FILES_DIR}` for uploaded files; Postgres data volume.
 
@@ -430,10 +514,16 @@ Volume mounts: `${FILES_DIR}` for uploaded files; Postgres data volume.
 - **SSO (Google Workspace OAuth)** — deferred to v2 when team size grows.
 - **Cross-conversation file library** — deferred; current per-conversation scope is intentional for v1 simplicity.
 - **Per-agent model overrides** — deferred; v1 uses one model per conversation across all agents.
-- **Streaming sub-agent updates to UI** — deferred; v1 waits for sub-agent completion before composing.
+- **Sub-agent inner-token streaming** — deferred; v1 streams dispatch-level events (see §4) so the user always sees progress, but a sub-agent's own LLM tokens are not surfaced word-by-word.
+- **E2B cross-turn file caching** — deferred; v1 re-uploads files per code-touching turn. Bounded by upload caps (§4); revisit if it bites.
+- **MFA / forgot-password flows** — deferred; admin-managed accounts only.
+- **Cross-provider conversation switch with re-embedding** — deferred. v1 locks `embedding_provider` at conversation create; conversations with files cannot swap providers.
+- **Langfuse self-hosting / pre-export PII redaction** — deferred; v1 uses Langfuse Cloud and assumes internal-team-safe data (see §6).
 - **Concurrent shared-state sessions / multi-tenant scaling** — out of scope; revisit if user count grows.
 - **External APM (Sentry, Datadog)** — deferred; Langfuse + structured logs cover v1 needs.
 - **Remote skill fetching / shared skill repo** — deferred; v1 skills are local markdown files curated via PR.
+- **Migrate Gemini embeddings to `google-genai`** — the v1 client uses `google.generativeai`, which Google has deprecated. Functional but emits a `FutureWarning` and risks future breakage. No timeline impact for v1; targeted for v2.
+- **Wire `turn_metrics.sub_agent_dispatches` from the deepagents graph state** — the column exists and is enum-validated, but the live value is currently always 0 because the dispatch count isn't extracted from `agent` state at turn end. `spawn_count` is wired correctly; this is the deepagents-side counterpart.
 
 ---
 

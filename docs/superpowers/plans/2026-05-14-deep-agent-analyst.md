@@ -303,30 +303,52 @@ git commit -m "chore: project scaffold"
 ```python
 # tests/unit/test_config.py
 import os
+import pytest
+from pydantic import ValidationError
 from deep_agent.config import Settings
 
-def test_settings_loads_from_env(monkeypatch):
+def _base_env(monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgresql+psycopg://u:p@h:5432/d")
-    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     monkeypatch.setenv("E2B_API_KEY", "e2b-test")
     monkeypatch.setenv("LANGFUSE_PUBLIC_KEY", "pk")
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk")
     monkeypatch.setenv("FILES_DIR", "/tmp/files")
     monkeypatch.setenv("SESSION_SECRET", "secret")
 
+def test_settings_loads_from_env(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.setenv("OPENAI_API_KEY", "sk-test")
     s = Settings()
-
     assert s.database_url == "postgresql+psycopg://u:p@h:5432/d"
     assert s.openai_api_key == "sk-test"
-    assert s.max_spawns_per_turn == 5  # default
-    assert s.e2b_exec_timeout_seconds == 60  # default
+    # Defaults
+    assert s.max_spawns_per_turn == 5
+    assert s.e2b_exec_timeout_seconds == 60
+    assert s.max_file_mb == 25
+    assert s.max_pdf_pages == 500
+    assert s.max_tabular_rows == 1_000_000
+    assert s.max_files_per_conv == 20
 
 def test_settings_rejects_missing_required(monkeypatch):
     monkeypatch.delenv("DATABASE_URL", raising=False)
-    import pytest
-    from pydantic import ValidationError
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
+
+def test_at_least_one_provider_key_required(monkeypatch):
+    # Neither OPENAI_API_KEY nor GOOGLE_API_KEY set → reject.
+    _base_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.delenv("GOOGLE_API_KEY", raising=False)
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None)
+
+def test_gemini_only_deploy_allowed(monkeypatch):
+    _base_env(monkeypatch)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setenv("GOOGLE_API_KEY", "g-test")
+    s = Settings(_env_file=None)
+    assert s.openai_api_key == ""
+    assert s.google_api_key == "g-test"
 ```
 
 - [ ] **Step 2: Run test — expect fail**
@@ -338,13 +360,16 @@ Expected: ImportError (module doesn't exist).
 
 ```python
 # src/deep_agent/config.py
+from pydantic import model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file=".env", extra="ignore")
 
     database_url: str
-    openai_api_key: str
+    # Provider keys: at least one of openai_api_key / google_api_key must be set
+    # (validated below). Both default to empty so a single-provider deploy works.
+    openai_api_key: str = ""
     google_api_key: str = ""
     e2b_api_key: str
     langfuse_public_key: str
@@ -360,6 +385,21 @@ class Settings(BaseSettings):
     e2b_exec_timeout_seconds: int = 60
     turn_timeout_seconds: int = 300
 
+    # Upload caps (spec §4)
+    max_file_mb: int = 25
+    max_pdf_pages: int = 500
+    max_tabular_rows: int = 1_000_000
+    max_files_per_conv: int = 20
+
+    @model_validator(mode="after")
+    def _at_least_one_provider(self) -> "Settings":
+        if not self.openai_api_key and not self.google_api_key:
+            raise ValueError(
+                "at least one of OPENAI_API_KEY or GOOGLE_API_KEY must be set"
+            )
+        return self
+
+
 _settings: Settings | None = None
 
 def get_settings() -> Settings:
@@ -372,7 +412,7 @@ def get_settings() -> Settings:
 - [ ] **Step 4: Run tests — expect pass**
 
 Run: `pytest tests/unit/test_config.py -v`
-Expected: both pass.
+Expected: 4 passed.
 
 - [ ] **Step 5: Commit**
 
@@ -505,9 +545,18 @@ def test_message_has_trace_json_column():
     assert "trace_json" in cols
     assert "conversation_id" in cols
 
-def test_document_chunks_has_vector_column():
+def test_document_chunks_has_provider_aware_vector_columns():
     cols = {c.name for c in DocumentChunk.__table__.columns}
-    assert "embedding" in cols
+    assert "embedding_provider" in cols
+    assert "embedding_oai" in cols
+    assert "embedding_gem" in cols
+    # Legacy single 'embedding' column must NOT exist (spec §5 forbids it).
+    assert "embedding" not in cols
+
+def test_conversation_has_embedding_provider_and_title_edited_at():
+    cols = {c.name for c in Conversation.__table__.columns}
+    assert "embedding_provider" in cols
+    assert "title_edited_at" in cols
 ```
 
 - [ ] **Step 2: Run — expect fail**
@@ -529,7 +578,7 @@ import uuid
 from datetime import datetime
 from sqlalchemy import (
     Column, String, Text, Integer, BigInteger, ForeignKey,
-    DateTime, Numeric, func
+    DateTime, Numeric, CheckConstraint, func
 )
 from sqlalchemy.dialects.postgresql import UUID, JSONB
 from sqlalchemy.orm import DeclarativeBase, relationship, Mapped, mapped_column
@@ -553,10 +602,18 @@ class User(Base):
 
 class Conversation(Base):
     __tablename__ = "conversations"
+    __table_args__ = (
+        CheckConstraint(
+            "embedding_provider IN ('openai', 'gemini')",
+            name="conversations_embedding_provider_check",
+        ),
+    )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), nullable=False)
     title: Mapped[str | None] = mapped_column(String)
+    title_edited_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
     model_choice: Mapped[str] = mapped_column(String, nullable=False)
+    embedding_provider: Mapped[str] = mapped_column(String, nullable=False)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now(), onupdate=func.now())
     archived_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True))
@@ -595,11 +652,21 @@ class File(Base):
 
 class DocumentChunk(Base):
     __tablename__ = "document_chunks"
+    __table_args__ = (
+        CheckConstraint(
+            # Exactly one populated, and the populated column matches the provider.
+            "(embedding_provider = 'openai' AND embedding_oai IS NOT NULL AND embedding_gem IS NULL) "
+            "OR (embedding_provider = 'gemini' AND embedding_gem IS NOT NULL AND embedding_oai IS NULL)",
+            name="document_chunks_embedding_provider_match",
+        ),
+    )
     id: Mapped[uuid.UUID] = mapped_column(UUID(as_uuid=True), primary_key=True, default=uuid.uuid4)
     file_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("files.id", ondelete="CASCADE"), nullable=False, index=True)
     chunk_index: Mapped[int] = mapped_column(Integer, nullable=False)
     text: Mapped[str] = mapped_column(Text, nullable=False)
-    embedding: Mapped[list[float]] = mapped_column(Vector(1536))
+    embedding_provider: Mapped[str] = mapped_column(String, nullable=False)
+    embedding_oai: Mapped[list[float] | None] = mapped_column(Vector(1536))
+    embedding_gem: Mapped[list[float] | None] = mapped_column(Vector(768))
     page: Mapped[int | None] = mapped_column(Integer)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
@@ -624,20 +691,39 @@ class TurnMetric(Base):
 - [ ] **Step 4: Run — expect pass**
 
 Run: `pytest tests/unit/test_db_models.py -v`
-Expected: 3 passed.
+Expected: 4 passed.
 
 - [ ] **Step 5: Generate initial migration**
 
 Run: `alembic revision --autogenerate -m "initial schema"`
 Expected: a file in `migrations/versions/` describing all tables.
 
-Edit the generated migration's `upgrade()` to add the pgvector extension *first*:
+Edit the generated migration's `upgrade()` to (a) add the pgvector extension first, and (b) append the two partial ivfflat indexes that `--autogenerate` cannot infer:
 
 ```python
 def upgrade() -> None:
     op.execute("CREATE EXTENSION IF NOT EXISTS vector")
     # ... rest of autogenerated ops ...
+    op.execute(
+        "CREATE INDEX document_chunks_embedding_oai_ivfflat "
+        "ON document_chunks USING ivfflat (embedding_oai vector_cosine_ops) "
+        "WITH (lists = 100) "
+        "WHERE embedding_oai IS NOT NULL"
+    )
+    op.execute(
+        "CREATE INDEX document_chunks_embedding_gem_ivfflat "
+        "ON document_chunks USING ivfflat (embedding_gem vector_cosine_ops) "
+        "WITH (lists = 100) "
+        "WHERE embedding_gem IS NOT NULL"
+    )
+
+def downgrade() -> None:
+    op.execute("DROP INDEX IF EXISTS document_chunks_embedding_gem_ivfflat")
+    op.execute("DROP INDEX IF EXISTS document_chunks_embedding_oai_ivfflat")
+    # ... rest of autogenerated downgrade ops ...
 ```
+
+Also verify the autogenerated migration includes both CHECK constraints (`conversations_embedding_provider_check`, `document_chunks_embedding_provider_match`). If alembic missed either, add `op.create_check_constraint(...)` calls manually.
 
 - [ ] **Step 6: Apply migration and verify**
 
@@ -901,14 +987,20 @@ git commit -m "feat(auth): add_user CLI for invite-only signup"
 ```python
 # tests/unit/test_storage.py
 import uuid
+import pytest
 from pathlib import Path
-from deep_agent.storage.files import save_file, file_path, sidecar_path
+from deep_agent.storage.files import (
+    save_file, file_path, sidecar_path,
+    enforce_upload_size, enforce_per_conversation_count,
+    UploadTooLargeError, TooManyFilesError,
+)
+
+def _reset_settings():
+    import deep_agent.config as cfg; cfg._settings = None
 
 def test_save_file_writes_to_conversation_dir(tmp_path, monkeypatch):
     monkeypatch.setenv("FILES_DIR", str(tmp_path))
-    from deep_agent.config import get_settings
-    get_settings.cache_clear() if hasattr(get_settings, "cache_clear") else None  # ensure reload
-
+    _reset_settings()
     conv_id = uuid.uuid4()
     file_id = uuid.uuid4()
     path = save_file(conv_id, file_id, "sales.csv", b"a,b\n1,2\n")
@@ -920,6 +1012,28 @@ def test_save_file_writes_to_conversation_dir(tmp_path, monkeypatch):
 def test_sidecar_path_replaces_extension(tmp_path):
     p = sidecar_path("/x/abc__doc.pdf", ".txt")
     assert p == "/x/abc__doc.txt"
+
+def test_enforce_upload_size_rejects_over_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILE_MB", "1")
+    _reset_settings()
+    with pytest.raises(UploadTooLargeError):
+        enforce_upload_size(2 * 1024 * 1024)  # 2 MB > 1 MB cap
+
+def test_enforce_upload_size_accepts_under_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILE_MB", "1")
+    _reset_settings()
+    enforce_upload_size(500 * 1024)  # 500 KB; should not raise
+
+def test_enforce_per_conversation_count_rejects_at_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILES_PER_CONV", "3")
+    _reset_settings()
+    with pytest.raises(TooManyFilesError):
+        enforce_per_conversation_count(current_count=3)
+
+def test_enforce_per_conversation_count_accepts_under_cap(monkeypatch):
+    monkeypatch.setenv("MAX_FILES_PER_CONV", "3")
+    _reset_settings()
+    enforce_per_conversation_count(current_count=2)  # should not raise
 ```
 
 - [ ] **Step 2: Run — expect fail**
@@ -939,6 +1053,14 @@ import os
 import uuid
 from pathlib import Path
 from deep_agent.config import get_settings
+
+
+class UploadTooLargeError(ValueError):
+    """File exceeds MAX_FILE_MB."""
+
+
+class TooManyFilesError(ValueError):
+    """Conversation already has MAX_FILES_PER_CONV files."""
 
 
 def _root() -> Path:
@@ -971,18 +1093,37 @@ def list_conversation_files(conversation_id: uuid.UUID) -> list[str]:
     if not d.exists():
         return []
     return [str(p) for p in sorted(d.iterdir()) if p.is_file() and not p.name.endswith((".txt", ".meta.json"))]
+
+
+def enforce_upload_size(size_bytes: int) -> None:
+    """Raise UploadTooLargeError if size exceeds the configured MAX_FILE_MB."""
+    cap_bytes = get_settings().max_file_mb * 1024 * 1024
+    if size_bytes > cap_bytes:
+        raise UploadTooLargeError(
+            f"file size {size_bytes} bytes exceeds cap {cap_bytes} "
+            f"({get_settings().max_file_mb} MB)"
+        )
+
+
+def enforce_per_conversation_count(*, current_count: int) -> None:
+    """Raise TooManyFilesError if the conversation is already at MAX_FILES_PER_CONV."""
+    cap = get_settings().max_files_per_conv
+    if current_count >= cap:
+        raise TooManyFilesError(
+            f"conversation already has {current_count} files; cap is {cap}"
+        )
 ```
 
 - [ ] **Step 4: Run — expect pass**
 
 Run: `pytest tests/unit/test_storage.py -v`
-Expected: 2 passed.
+Expected: 6 passed.
 
 - [ ] **Step 5: Commit**
 
 ```bash
 git add src/deep_agent/storage/ tests/unit/test_storage.py
-git commit -m "feat(storage): per-conversation file paths + writes"
+git commit -m "feat(storage): per-conversation file paths, writes, and upload caps"
 ```
 
 ---
@@ -1208,7 +1349,11 @@ git commit -m "feat(parsers): PDF and Word extraction"
 Append:
 
 ```python
-from deep_agent.parsers.dispatch import parse_upload
+import pytest
+from deep_agent.parsers.dispatch import parse_upload, PdfTooManyPagesError, TabularTooManyRowsError
+
+def _reset_settings():
+    import deep_agent.config as cfg; cfg._settings = None
 
 def test_dispatch_csv(tmp_path):
     src = tmp_path / "data.csv"
@@ -1218,9 +1363,29 @@ def test_dispatch_csv(tmp_path):
     assert result["schema"]["row_count"] == 2
 
 def test_dispatch_unknown():
-    import pytest
     with pytest.raises(ValueError):
         parse_upload("/tmp/x.xyz", filename="x.xyz", mime="application/octet-stream")
+
+def test_dispatch_csv_rejects_over_row_cap(tmp_path, monkeypatch):
+    monkeypatch.setenv("MAX_TABULAR_ROWS", "2")
+    _reset_settings()
+    src = tmp_path / "big.csv"
+    src.write_text("a,b\n1,2\n3,4\n5,6\n")  # 3 data rows > cap of 2
+    with pytest.raises(TabularTooManyRowsError):
+        parse_upload(str(src), filename="big.csv", mime="text/csv")
+
+# PDF page-cap rejection is exercised in integration tests where a real PDF
+# with > MAX_PDF_PAGES is fixture-cheap. Unit-level coverage via mock:
+def test_dispatch_pdf_rejects_over_page_cap(tmp_path, monkeypatch):
+    from unittest.mock import patch
+    monkeypatch.setenv("MAX_PDF_PAGES", "1")
+    _reset_settings()
+    src = tmp_path / "x.pdf"
+    src.write_bytes(b"%PDF-1.4\n%%EOF\n")  # bytes don't matter; we patch extract_pdf
+    fake = {"page_count": 5, "pages": ["a"] * 5, "text": "a"}
+    with patch("deep_agent.parsers.dispatch.extract_pdf", return_value=fake):
+        with pytest.raises(PdfTooManyPagesError):
+            parse_upload(str(src), filename="x.pdf", mime="application/pdf")
 ```
 
 - [ ] **Step 2: Implement**
@@ -1228,6 +1393,7 @@ def test_dispatch_unknown():
 ```python
 # src/deep_agent/parsers/dispatch.py
 from pathlib import Path
+from deep_agent.config import get_settings
 from deep_agent.parsers.tabular import parse_tabular_schema, write_schema_sidecar
 from deep_agent.parsers.pdf import extract_pdf
 from deep_agent.parsers.docx import extract_docx
@@ -1239,14 +1405,35 @@ DOCX_EXTS = {".docx"}
 TEXT_EXTS = {".txt", ".md"}
 
 
+class PdfTooManyPagesError(ValueError):
+    """PDF exceeds MAX_PDF_PAGES."""
+
+
+class TabularTooManyRowsError(ValueError):
+    """Tabular file exceeds MAX_TABULAR_ROWS."""
+
+
 def parse_upload(storage_path: str, *, filename: str, mime: str | None) -> dict:
+    """Parse an uploaded file. Enforces post-parse upload caps (spec §4):
+    PDFs over MAX_PDF_PAGES or tabular files over MAX_TABULAR_ROWS are rejected
+    with a dedicated exception that the caller surfaces inline.
+    """
+    s = get_settings()
     ext = Path(filename).suffix.lower()
     if ext in TABULAR_EXTS:
         hint = parse_tabular_schema(storage_path)
+        if hint.get("row_count", 0) > s.max_tabular_rows:
+            raise TabularTooManyRowsError(
+                f"{filename} has {hint['row_count']} rows; cap is {s.max_tabular_rows}"
+            )
         sidecar = write_schema_sidecar(storage_path, hint)
         return {"kind": "tabular", "schema": hint, "sidecar_path": sidecar}
     if ext in PDF_EXTS:
         data = extract_pdf(storage_path)
+        if data["page_count"] > s.max_pdf_pages:
+            raise PdfTooManyPagesError(
+                f"{filename} has {data['page_count']} pages; cap is {s.max_pdf_pages}"
+            )
         txt_path = sidecar_path(storage_path, ".txt")
         Path(txt_path).write_text(data["text"])
         return {"kind": "document", "text": data["text"], "pages": data["pages"], "sidecar_path": txt_path}
@@ -1264,13 +1451,13 @@ def parse_upload(storage_path: str, *, filename: str, mime: str | None) -> dict:
 - [ ] **Step 3: Run — expect pass**
 
 Run: `pytest tests/unit/test_parsers.py -v`
-Expected: 5 passed.
+Expected: 7 passed.
 
 - [ ] **Step 4: Commit**
 
 ```bash
 git add src/deep_agent/parsers/dispatch.py tests/unit/test_parsers.py
-git commit -m "feat(parsers): dispatch + sidecar writer"
+git commit -m "feat(parsers): dispatch + sidecar writer + page/row caps"
 ```
 
 ---
@@ -1346,55 +1533,157 @@ git commit -m "feat(embeddings): page-aware chunker"
 
 ---
 
-## Task 14: OpenAI embeddings client + chunk persistence
+## Task 14: Embeddings client (per-provider) + chunk persistence
 
 **Files:**
 - Create: `src/deep_agent/embeddings/client.py`
 - Create: `src/deep_agent/db/crud.py`
 - Test: `tests/unit/test_embeddings_client.py`
 
-- [ ] **Step 1: Write failing test (mocked OpenAI)**
+The embeddings module dispatches by `provider` ('openai' | 'gemini'). OpenAI uses `text-embedding-3-small` (1536). Gemini uses `text-embedding-004` (768). Callers MUST pass the conversation's locked `embedding_provider`.
+
+- [ ] **Step 1: Write failing tests (mocked, both providers)**
 
 ```python
 # tests/unit/test_embeddings_client.py
+import pytest
 from unittest.mock import patch, MagicMock
-from deep_agent.embeddings.client import embed_texts
+from deep_agent.embeddings.client import embed_texts, EMBED_DIMS
 
-def test_embed_texts_calls_openai_batch():
+def test_dim_table():
+    assert EMBED_DIMS == {"openai": 1536, "gemini": 768}
+
+def test_embed_texts_openai():
     fake = MagicMock()
     fake.embeddings.create.return_value = MagicMock(
         data=[MagicMock(embedding=[0.1] * 1536), MagicMock(embedding=[0.2] * 1536)]
     )
-    with patch("deep_agent.embeddings.client._client", fake):
-        out = embed_texts(["a", "b"])
-    assert len(out) == 2
-    assert len(out[0]) == 1536
+    with patch("deep_agent.embeddings.client._oai_client", fake):
+        out = embed_texts(provider="openai", texts=["a", "b"])
+    assert len(out) == 2 and len(out[0]) == 1536
     fake.embeddings.create.assert_called_once()
+
+def test_embed_texts_gemini():
+    fake_resp = {"embedding": [[0.3] * 768, [0.4] * 768]}
+    fake_embed = MagicMock(return_value=fake_resp)
+    with patch("deep_agent.embeddings.client._gemini_embed_batch", fake_embed):
+        out = embed_texts(provider="gemini", texts=["a", "b"])
+    assert len(out) == 2 and len(out[0]) == 768
+    fake_embed.assert_called_once_with(["a", "b"])
+
+def test_unknown_provider_rejected():
+    with pytest.raises(ValueError):
+        embed_texts(provider="cohere", texts=["x"])
+```
+
+Tests for the cross-provider lock helpers go in `tests/integration/test_provider_lock.py` — they require a real Postgres because pgvector and sqlite don't compose cleanly:
+
+```python
+# tests/integration/test_provider_lock.py
+import uuid
+import pytest
+from deep_agent.auth.users import create_user
+from deep_agent.db.session import db_session
+from deep_agent.db.models import Conversation, File, DocumentChunk
+from deep_agent.db.crud import (
+    has_document_chunks, update_conversation_model_choice, CrossProviderLocked,
+)
+
+
+def _seed_conv(provider: str = "openai") -> uuid.UUID:
+    with db_session() as db:
+        u = create_user(db, email=f"u-{uuid.uuid4()}@x.com", password="x", display_name=None)
+        c = Conversation(user_id=u.id, model_choice=f"{provider}:m", embedding_provider=provider)
+        db.add(c); db.flush()
+        return c.id
+
+
+def test_within_provider_switch_allowed():
+    cid = _seed_conv(provider="openai")
+    with db_session() as db:
+        update_conversation_model_choice(db, conversation_id=cid, new_model_choice="openai:gpt-4o")
+        conv = db.get(Conversation, cid)
+        assert conv.model_choice == "openai:gpt-4o"
+        assert conv.embedding_provider == "openai"
+
+
+def test_cross_provider_blocked_when_chunks_exist():
+    cid = _seed_conv(provider="openai")
+    with db_session() as db:
+        f = File(conversation_id=cid, filename="x.pdf", mime="application/pdf",
+                 size_bytes=1, storage_path="/x")
+        db.add(f); db.flush()
+        db.add(DocumentChunk(file_id=f.id, chunk_index=0, text="t",
+                             embedding_provider="openai", embedding_oai=[0.0] * 1536))
+        db.flush()
+        assert has_document_chunks(db, conversation_id=cid)
+        with pytest.raises(CrossProviderLocked):
+            update_conversation_model_choice(db, conversation_id=cid, new_model_choice="gemini:1.5-pro")
+
+
+def test_cross_provider_allowed_when_no_chunks():
+    cid = _seed_conv(provider="openai")
+    with db_session() as db:
+        assert not has_document_chunks(db, conversation_id=cid)
+        update_conversation_model_choice(db, conversation_id=cid, new_model_choice="gemini:1.5-pro")
+        conv = db.get(Conversation, cid)
+        assert conv.model_choice == "gemini:1.5-pro"
+        assert conv.embedding_provider == "gemini"  # relocked
 ```
 
 - [ ] **Step 2: Implement**
 
 ```python
 # src/deep_agent/embeddings/client.py
+from __future__ import annotations
+from typing import Literal
 from openai import OpenAI
+import google.generativeai as genai
 from deep_agent.config import get_settings
 
-_client: OpenAI | None = None
+Provider = Literal["openai", "gemini"]
+
+EMBED_DIMS: dict[str, int] = {"openai": 1536, "gemini": 768}
+
+_OAI_MODEL = "text-embedding-3-small"
+_GEM_MODEL = "models/text-embedding-004"
+
+_oai_client: OpenAI | None = None
+_gemini_configured: bool = False
 
 
-def _get_client() -> OpenAI:
-    global _client
-    if _client is None:
-        _client = OpenAI(api_key=get_settings().openai_api_key)
-    return _client
+def _get_oai() -> OpenAI:
+    global _oai_client
+    if _oai_client is None:
+        _oai_client = OpenAI(api_key=get_settings().openai_api_key)
+    return _oai_client
 
 
-def embed_texts(texts: list[str], model: str = "text-embedding-3-small") -> list[list[float]]:
+def _ensure_gemini() -> None:
+    global _gemini_configured
+    if not _gemini_configured:
+        genai.configure(api_key=get_settings().google_api_key)
+        _gemini_configured = True
+
+
+def _gemini_embed_batch(texts: list[str]) -> dict:
+    # Wrapper so tests can patch a single function. google.generativeai's
+    # batch_embed_contents returns {'embedding': [[float, ...], ...]}.
+    _ensure_gemini()
+    return genai.embed_content(model=_GEM_MODEL, content=texts, task_type="retrieval_document")
+
+
+def embed_texts(*, provider: Provider, texts: list[str]) -> list[list[float]]:
+    if provider not in EMBED_DIMS:
+        raise ValueError(f"unknown embedding provider: {provider!r}")
     if not texts:
         return []
-    client = _client if _client is not None else _get_client()
-    resp = client.embeddings.create(model=model, input=texts)
-    return [d.embedding for d in resp.data]
+    if provider == "openai":
+        resp = _get_oai().embeddings.create(model=_OAI_MODEL, input=texts)
+        return [d.embedding for d in resp.data]
+    # gemini
+    resp = _gemini_embed_batch(texts)
+    return list(resp["embedding"])
 ```
 
 ```python
@@ -1405,27 +1694,98 @@ from sqlalchemy import select
 from deep_agent.db.models import DocumentChunk, File, Conversation, Message
 
 
-def insert_chunks(db: Session, *, file_id: uuid.UUID, chunks: list[dict], embeddings: list[list[float]]) -> int:
+def insert_chunks(
+    db: Session,
+    *,
+    file_id: uuid.UUID,
+    provider: str,
+    chunks: list[dict],
+    embeddings: list[list[float]],
+) -> int:
     assert len(chunks) == len(embeddings)
+    if provider not in ("openai", "gemini"):
+        raise ValueError(f"unknown embedding provider: {provider!r}")
     for chunk, emb in zip(chunks, embeddings):
         db.add(DocumentChunk(
             file_id=file_id,
             chunk_index=chunk["index"],
             text=chunk["text"],
-            embedding=emb,
+            embedding_provider=provider,
+            embedding_oai=emb if provider == "openai" else None,
+            embedding_gem=emb if provider == "gemini" else None,
             page=chunk["page"],
         ))
     db.flush()
     return len(chunks)
 
 
-def search_chunks_by_embedding(db: Session, *, conversation_id: uuid.UUID, query_embedding: list[float], k: int = 5) -> list[DocumentChunk]:
-    # cosine distance via pgvector `<=>` operator (lower = closer)
+def has_document_chunks(db: Session, *, conversation_id: uuid.UUID) -> bool:
+    """True iff this conversation has at least one embedded chunk.
+
+    Used to enforce the cross-provider lock: once chunks exist, the
+    conversation's embedding_provider is sticky.
+    """
+    stmt = (
+        select(DocumentChunk.id)
+        .join(File, DocumentChunk.file_id == File.id)
+        .where(File.conversation_id == conversation_id)
+        .limit(1)
+    )
+    return db.execute(stmt).first() is not None
+
+
+class CrossProviderLocked(ValueError):
+    """Raised when a model_choice change would cross providers and chunks exist."""
+
+
+def update_conversation_model_choice(
+    db: Session, *, conversation_id: uuid.UUID, new_model_choice: str
+) -> None:
+    """Persist a model_choice change, enforcing the embedding_provider lock.
+
+    Within-provider switches always allowed. Cross-provider switches are blocked
+    while any document_chunks rows exist for the conversation (spec §5).
+    """
+    conv = db.get(Conversation, conversation_id)
+    if conv is None:
+        raise ValueError(f"conversation not found: {conversation_id}")
+    if conv.model_choice == new_model_choice:
+        return  # no-op
+
+    new_provider = new_model_choice.split(":", 1)[0]
+    if new_provider != conv.embedding_provider:
+        if has_document_chunks(db, conversation_id=conversation_id):
+            raise CrossProviderLocked(
+                f"cannot switch from {conv.embedding_provider!r} to {new_provider!r}: "
+                f"conversation has embedded document chunks. Delete all attached files first."
+            )
+        # No chunks — cross-provider switch is allowed; relock the provider.
+        conv.embedding_provider = new_provider
+    conv.model_choice = new_model_choice
+    db.flush()
+
+
+def search_chunks_by_embedding(
+    db: Session,
+    *,
+    conversation_id: uuid.UUID,
+    provider: str,
+    query_embedding: list[float],
+    k: int = 5,
+) -> list[DocumentChunk]:
+    # Pick the column matching the conversation's locked provider.
+    if provider == "openai":
+        emb_col = DocumentChunk.embedding_oai
+    elif provider == "gemini":
+        emb_col = DocumentChunk.embedding_gem
+    else:
+        raise ValueError(f"unknown embedding provider: {provider!r}")
     stmt = (
         select(DocumentChunk)
         .join(File, DocumentChunk.file_id == File.id)
         .where(File.conversation_id == conversation_id)
-        .order_by(DocumentChunk.embedding.cosine_distance(query_embedding))
+        .where(DocumentChunk.embedding_provider == provider)
+        .order_by(emb_col.cosine_distance(query_embedding))
         .limit(k)
     )
     return list(db.execute(stmt).scalars())
@@ -1434,13 +1794,17 @@ def search_chunks_by_embedding(db: Session, *, conversation_id: uuid.UUID, query
 - [ ] **Step 3: Run — expect pass**
 
 Run: `pytest tests/unit/test_embeddings_client.py -v`
-Expected: 1 passed.
+Expected: 3 passed.
+
+Run: `pytest tests/integration/test_provider_lock.py -v`
+Expected: 3 passed (requires running Postgres).
 
 - [ ] **Step 4: Commit**
 
 ```bash
-git add src/deep_agent/embeddings/client.py src/deep_agent/db/crud.py tests/unit/test_embeddings_client.py
-git commit -m "feat(embeddings): OpenAI client + chunk persistence + cosine search"
+git add src/deep_agent/embeddings/client.py src/deep_agent/db/crud.py \
+        tests/unit/test_embeddings_client.py tests/integration/test_provider_lock.py
+git commit -m "feat(embeddings): per-provider client, provider-aware persistence, cross-provider lock"
 ```
 
 ---
@@ -1803,30 +2167,45 @@ git commit -m "feat(tools): virtual filesystem for read/list/write"
 
 - [ ] **Step 1: Write failing test**
 
+`search_chunks` looks up the conversation's locked `embedding_provider`, embeds the query with the matching provider, and queries the matching vector column. The graph builder injects `conversation_id` (see Task 26); the tool resolves the provider per call so there's no stale provider if the conversation row is mutated mid-turn (shouldn't happen, but cheap to be defensive).
+
 ```python
 # tests/unit/test_tools_search.py
 import uuid
 from unittest.mock import patch
 from deep_agent.tools.search import search_chunks
 
-def test_search_chunks_embeds_and_calls_crud():
+def test_search_chunks_uses_conversation_provider_openai():
     conv_id = uuid.uuid4()
-
     fake_chunks = [
         type("X", (), {"text": "first hit", "page": 2, "file_id": uuid.uuid4()})(),
         type("X", (), {"text": "second hit", "page": 5, "file_id": uuid.uuid4()})(),
     ]
-    with patch("deep_agent.tools.search.embed_texts", return_value=[[0.0] * 1536]) as emb, \
+    with patch("deep_agent.tools.search._get_provider", return_value="openai") as gp, \
+         patch("deep_agent.tools.search.embed_texts", return_value=[[0.0] * 1536]) as emb, \
          patch("deep_agent.tools.search.search_chunks_by_embedding", return_value=fake_chunks) as srch, \
          patch("deep_agent.tools.search.db_session") as ds:
         ds.return_value.__enter__.return_value = object()
         out = search_chunks(conversation_id=conv_id, query="what is X?", k=2)
-    emb.assert_called_once_with(["what is X?"])
+    gp.assert_called_once_with(conv_id)
+    emb.assert_called_once_with(provider="openai", texts=["what is X?"])
     srch.assert_called_once()
+    kwargs = srch.call_args.kwargs
+    assert kwargs["provider"] == "openai"
     assert out == [
         {"text": "first hit", "page": 2, "file_id": str(fake_chunks[0].file_id)},
         {"text": "second hit", "page": 5, "file_id": str(fake_chunks[1].file_id)},
     ]
+
+def test_search_chunks_uses_conversation_provider_gemini():
+    conv_id = uuid.uuid4()
+    with patch("deep_agent.tools.search._get_provider", return_value="gemini"), \
+         patch("deep_agent.tools.search.embed_texts", return_value=[[0.0] * 768]) as emb, \
+         patch("deep_agent.tools.search.search_chunks_by_embedding", return_value=[]), \
+         patch("deep_agent.tools.search.db_session") as ds:
+        ds.return_value.__enter__.return_value = object()
+        search_chunks(conversation_id=conv_id, query="q", k=2)
+    emb.assert_called_once_with(provider="gemini", texts=["q"])
 ```
 
 - [ ] **Step 2: Implement**
@@ -1836,20 +2215,36 @@ def test_search_chunks_embeds_and_calls_crud():
 import uuid
 from deep_agent.db.session import db_session
 from deep_agent.db.crud import search_chunks_by_embedding
+from deep_agent.db.models import Conversation
 from deep_agent.embeddings.client import embed_texts
 
 
-def search_chunks(*, conversation_id: uuid.UUID, query: str, k: int = 5) -> list[dict]:
-    embedding = embed_texts([query])[0]
+def _get_provider(conversation_id: uuid.UUID) -> str:
     with db_session() as db:
-        rows = search_chunks_by_embedding(db, conversation_id=conversation_id, query_embedding=embedding, k=k)
+        conv = db.get(Conversation, conversation_id)
+        if conv is None:
+            raise ValueError(f"conversation not found: {conversation_id}")
+        return conv.embedding_provider
+
+
+def search_chunks(*, conversation_id: uuid.UUID, query: str, k: int = 5) -> list[dict]:
+    provider = _get_provider(conversation_id)
+    embedding = embed_texts(provider=provider, texts=[query])[0]
+    with db_session() as db:
+        rows = search_chunks_by_embedding(
+            db,
+            conversation_id=conversation_id,
+            provider=provider,
+            query_embedding=embedding,
+            k=k,
+        )
         return [{"text": r.text, "page": r.page, "file_id": str(r.file_id)} for r in rows]
 ```
 
 - [ ] **Step 3: Run — expect pass**
 
 Run: `pytest tests/unit/test_tools_search.py -v`
-Expected: 1 passed.
+Expected: 2 passed.
 
 - [ ] **Step 4: Commit**
 
@@ -2263,12 +2658,14 @@ def test_budget_enforced():
     out = c.request(role_name="x", system_prompt="p", allowed_tools=["read_file"])
     assert isinstance(out, dict) and out.get("error") == "spawn_budget_exhausted"
 
-def test_happy_path_returns_descriptor():
+def test_happy_path_returns_validated_request():
     c = SpawnController(global_tools=GLOBAL_TOOLS, max_spawns=5)
     out = c.request(role_name="translator", system_prompt="translate to es", allowed_tools=["read_file"])
     assert out["role_name"] == "translator"
     assert out["allowed_tools"] == ["read_file"]
     assert "spawn_id" in out
+    # The descriptor is the validated request; actual react-agent execution
+    # happens in the spawn_specialist tool wrapper (see Task 26).
 ```
 
 - [ ] **Step 2: Implement**
@@ -2289,9 +2686,10 @@ class SpawnBudgetError(Exception):
 class SpawnController:
     """Validates dynamic-spawn requests and tracks per-turn budget.
 
-    Note: this controller produces an immutable *descriptor* per accepted spawn.
-    The actual sub-agent instantiation happens in agents.graph (see Task 26),
-    which consumes the descriptor.
+    Pure logic: no LLM calls, no execution. Returns a validated request descriptor
+    (role_name, system_prompt, allowed_tools, spawn_id) that the spawn_specialist
+    tool wrapper in agents.graph (Task 26) consumes to build and run a one-shot
+    react agent inline.
     """
 
     FORBIDDEN_TOOLS = {"spawn_specialist"}
@@ -2572,6 +2970,8 @@ from __future__ import annotations
 import uuid
 from typing import Any
 from langchain_core.tools import StructuredTool
+from langchain_core.messages import HumanMessage
+from langgraph.prebuilt import create_react_agent
 from deepagents import create_deep_agent
 
 from deep_agent.agents.registry import core_subagents
@@ -2638,25 +3038,47 @@ def build_agent(
     spawn_ctrl = SpawnController(global_tools=base_tools, max_spawns=max_spawns)
 
     def spawn_specialist(role_name: str, system_prompt: str, allowed_tools: list[str]) -> dict:
-        result = spawn_ctrl.request(
+        # Validate against allowlist + budget before doing any expensive work.
+        descriptor = spawn_ctrl.request(
             role_name=role_name, system_prompt=system_prompt, allowed_tools=allowed_tools,
         )
-        if "error" in result:
-            return result
+        if "error" in descriptor:
+            return descriptor
         spawn_ctrl.record_spawn()
-        # We register the spawned agent as a one-shot sub-agent payload.
-        # deepagents' `task` tool will dispatch to it via the name we add below.
-        # NOTE: live dynamic-registration depends on deepagents API; if create_deep_agent
-        # is built once-per-turn (it is, see below), we can return a descriptor and the
-        # planner addresses it as `subagent: <role_name>` in a follow-up via task().
-        return {"spawned": result}
+
+        # Build a one-shot react agent with the requested prompt + the allowlisted
+        # subset of the global tool registry. The agent runs to completion within
+        # this tool call and is discarded.
+        tools_for_spawn = [base_tools[name] for name in descriptor["allowed_tools"]]
+        spawn_agent = create_react_agent(
+            llm,
+            tools=tools_for_spawn,
+            prompt=descriptor["system_prompt"],
+        )
+        # The system_prompt is expected to carry the concrete task (the planner
+        # has already templated it). We invoke the agent with a minimal kickoff
+        # message so it produces a response.
+        result_state = spawn_agent.invoke(
+            {"messages": [HumanMessage(content="Proceed with the task described in your instructions.")]},
+        )
+        final_message = result_state["messages"][-1]
+        answer = getattr(final_message, "content", "") or ""
+
+        return {
+            "spawn_id": descriptor["spawn_id"],
+            "role_name": descriptor["role_name"],
+            "allowed_tools": descriptor["allowed_tools"],
+            "answer": answer,
+        }
 
     base_tools["spawn_specialist"] = StructuredTool.from_function(
         name="spawn_specialist",
         description=(
-            "Create an ad-hoc specialist sub-agent. Args: role_name (string), system_prompt (string), "
-            "allowed_tools (list of tool names drawn from the global registry). "
-            "Returns a descriptor or an error envelope."
+            "Create and run a one-shot ad-hoc specialist sub-agent. "
+            "Args: role_name (string), system_prompt (string — must contain the full task description), "
+            "allowed_tools (list of tool names drawn from the global registry; cannot include 'spawn_specialist'). "
+            "Returns {spawn_id, role_name, allowed_tools, answer} on success, or {error, ...} on guardrail violation. "
+            "The spawned agent runs inline and is discarded; do not call it twice for the same task."
         ),
         func=spawn_specialist,
     )
@@ -2684,7 +3106,7 @@ def build_agent(
     return agent, spawn_ctrl
 ```
 
-> **Note on dynamic sub-agents:** The deepagents API in v0.0.x registers sub-agents at graph-build time. The v1 spawn model surfaces *descriptors* and logs them; if a future deepagents version exposes a true runtime-spawn API, swap `spawn_specialist` to dispatch live. The descriptor-only behavior is acceptable for v1 because the planner can also achieve novel-task handling by composing skills + existing sub-agents — actual unique specialists are rare.
+> **Note on dynamic sub-agents:** `deepagents` 0.0.5 has no runtime-spawn API, so `spawn_specialist` bypasses deepagents' sub-agent dispatch entirely. It builds a one-shot `langgraph.prebuilt.create_react_agent` inline with the requested system prompt and allowlisted tools, runs it to completion using the same LLM as the planner, and returns the final assistant text as the tool result. The inner agent's tool calls and LLM spans appear nested under the `spawn_specialist` tool call in the Langfuse trace. See spec §3 "Implementation note" for the rationale.
 
 - [ ] **Step 2: Smoke-import**
 
@@ -2729,7 +3151,10 @@ def test_attach_csv_creates_file_row_and_schema_hint(monkeypatch, tmp_path):
 
     with db_session() as db:
         user = create_user(db, email=f"u-{uuid.uuid4()}@x.com", password="x", display_name=None)
-        conv = Conversation(user_id=user.id, model_choice="openai:gpt-4o-mini", title="t")
+        conv = Conversation(
+            user_id=user.id, model_choice="openai:gpt-4o-mini",
+            embedding_provider="openai", title="t",
+        )
         db.add(conv); db.flush()
         conv_id = conv.id
         user_id = user.id
@@ -2756,9 +3181,13 @@ def test_attach_csv_creates_file_row_and_schema_hint(monkeypatch, tmp_path):
 # src/deep_agent/service/agent_service.py
 from __future__ import annotations
 import uuid
+from pathlib import Path
+from sqlalchemy import select, func
 from deep_agent.db.session import db_session
-from deep_agent.db.models import File
-from deep_agent.storage.files import save_file
+from deep_agent.db.models import File, Conversation
+from deep_agent.storage.files import (
+    save_file, enforce_upload_size, enforce_per_conversation_count,
+)
 from deep_agent.parsers.dispatch import parse_upload
 from deep_agent.embeddings.chunker import chunk_pages
 from deep_agent.embeddings.client import embed_texts
@@ -2769,12 +3198,30 @@ class AgentService:
     def attach_file(
         self, *, conversation_id: uuid.UUID, filename: str, data: bytes, mime: str | None,
     ) -> uuid.UUID:
+        # Pre-write enforcement: file size + per-conversation file count caps
+        # (spec §4 step 2). Reject before anything hits disk or DB.
+        enforce_upload_size(len(data))
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            if conv is None:
+                raise ValueError(f"conversation not found: {conversation_id}")
+            provider = conv.embedding_provider
+            current_count = db.execute(
+                select(func.count(File.id)).where(File.conversation_id == conversation_id)
+            ).scalar_one()
+            enforce_per_conversation_count(current_count=current_count)
+
         file_id = uuid.uuid4()
         storage_path = save_file(conversation_id, file_id, filename, data)
 
+        # Post-parse enforcement happens inside parse_upload (PDF pages,
+        # tabular rows). If parsing or a cap raises, roll back the file on
+        # disk so we don't leak orphaned uploads.
         try:
             parsed = parse_upload(storage_path, filename=filename, mime=mime)
-        except ValueError as e:
+        except ValueError:
+            Path(storage_path).unlink(missing_ok=True)
             raise
 
         with db_session() as db:
@@ -2793,8 +3240,17 @@ class AgentService:
             if parsed["kind"] == "document":
                 chunks = list(chunk_pages(parsed["pages"]))
                 if chunks:
-                    embeddings = embed_texts([c["text"] for c in chunks])
-                    insert_chunks(db, file_id=file_id, chunks=chunks, embeddings=embeddings)
+                    embeddings = embed_texts(
+                        provider=provider,
+                        texts=[c["text"] for c in chunks],
+                    )
+                    insert_chunks(
+                        db,
+                        file_id=file_id,
+                        provider=provider,
+                        chunks=chunks,
+                        embeddings=embeddings,
+                    )
         return file_id
 ```
 
@@ -2812,7 +3268,11 @@ git commit -m "feat(service): AgentService.attach_file with parse + embed"
 
 ---
 
-## Task 28: PostgresSaver + `run_turn` (sync, no streaming)
+## Task 28: PostgresSaver + `run_turn` (sync, no streaming) with title auto-generation
+
+After a successful first assistant turn, `run_turn` opportunistically generates
+a 6-word title via a cheap LLM call (spec §5). Failures are swallowed and
+retried on subsequent turns while `title IS NULL AND title_edited_at IS NULL`.
 
 **Files:**
 - Modify: `src/deep_agent/service/agent_service.py`
@@ -2837,7 +3297,10 @@ FIX = Path(__file__).parent.parent / "fixtures"
 def test_csv_turn_records_assistant_message(tmp_path):
     with db_session() as db:
         u = create_user(db, email=f"u-{uuid.uuid4()}@x.com", password="x", display_name=None)
-        conv = Conversation(user_id=u.id, model_choice="openai:gpt-4o-mini", title="t")
+        conv = Conversation(
+            user_id=u.id, model_choice="openai:gpt-4o-mini",
+            embedding_provider="openai", title="t",
+        )
         db.add(conv); db.flush()
         conv_id = conv.id
 
@@ -2866,7 +3329,7 @@ from langgraph.checkpoint.postgres import PostgresSaver
 from psycopg import Connection
 from deep_agent.config import get_settings
 from deep_agent.db.session import db_session
-from deep_agent.db.models import Message, File
+from deep_agent.db.models import Message, File, Conversation
 from deep_agent.storage.files import file_path
 from deep_agent.tools.files import VirtualFS
 from deep_agent.tools.run_python import LazySandboxHandle
@@ -2912,6 +3375,15 @@ class AgentService:
     def run_turn(self, *, conversation_id: uuid.UUID, user_message: str, model_choice: str) -> dict:
         start = time.time()
         s = get_settings()
+
+        # Persist + validate model_choice. Raises CrossProviderLocked if this
+        # turn would cross providers and the conversation already has chunks.
+        from deep_agent.db.crud import update_conversation_model_choice
+        with db_session() as db:
+            update_conversation_model_choice(
+                db, conversation_id=conversation_id, new_model_choice=model_choice,
+            )
+
         vfs, uploads = self._prepare_workspace(conversation_id)
 
         def factory() -> SandboxProtocol:
@@ -2950,7 +3422,60 @@ class AgentService:
                 content=assistant, trace_json=trace,
             ))
 
+        # Opportunistic title auto-generation (spec §5). Never fails the turn.
+        self._maybe_generate_title(
+            conversation_id=conversation_id,
+            llm=llm,
+            user_message=user_message,
+            assistant_message=assistant,
+        )
+
         return {"assistant": assistant, "trace": trace, "duration_ms": int((time.time() - start) * 1000)}
+
+    def _maybe_generate_title(
+        self, *, conversation_id: uuid.UUID, llm, user_message: str, assistant_message: str,
+    ) -> None:
+        """Generate a 6-word title for the conversation if missing and not user-edited.
+
+        Idempotent and best-effort:
+        - Skips if title IS NOT NULL or title_edited_at IS NOT NULL.
+        - Swallows LLM errors (rate limit, timeout, garbage output); next turn retries.
+        - Trims to 60 chars and strips wrapping quotes / trailing punctuation.
+        """
+        from langchain_core.messages import HumanMessage
+        from deep_agent.observability.logs import emit
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            if conv is None:
+                return
+            if conv.title is not None or conv.title_edited_at is not None:
+                return
+
+        prompt = (
+            "Summarize this exchange in <=6 words. No quotes. No trailing punctuation.\n\n"
+            f"USER: {user_message[:500]}\n\n"
+            f"ASSISTANT: {assistant_message[:500]}"
+        )
+        try:
+            resp = llm.invoke([HumanMessage(content=prompt)])
+            raw = getattr(resp, "content", "") or ""
+        except Exception as e:  # noqa: BLE001 — best-effort path
+            emit("title.generation_failed", conversation_id=str(conversation_id), error=str(e))
+            return
+
+        cleaned = raw.strip().strip('"\'').rstrip(".!?,;: ").strip()[:60]
+        if not cleaned:
+            return
+
+        with db_session() as db:
+            conv = db.get(Conversation, conversation_id)
+            # Re-check inside the transaction: the user might have set a title
+            # between the earlier read and now.
+            if conv is None or conv.title is not None or conv.title_edited_at is not None:
+                return
+            conv.title = cleaned
+            db.flush()
 ```
 
 - [ ] **Step 3: Run — expect pass (skipped without API key)**
@@ -3042,58 +3567,138 @@ git commit -m "feat(service): astream_turn for token + tool event stream"
 
 ---
 
-## Task 30: Turn metrics persistence
+## Task 30: Turn metrics persistence (with error_class enum)
 
 **Files:**
 - Create: `src/deep_agent/service/metrics.py`
 - Modify: `src/deep_agent/service/agent_service.py`
+- Test: `tests/unit/test_metrics.py`
 
-- [ ] **Step 1: Implement metrics helper**
+The `error_class` column is stored as text in the DB but validated by a Python
+`Enum` at write time (spec §6 taxonomy). This keeps the type narrow without
+incurring a Postgres ENUM migration.
+
+- [ ] **Step 1: Write failing test**
+
+```python
+# tests/unit/test_metrics.py
+import pytest
+from deep_agent.service.metrics import ErrorClass, _validate_error_class
+
+def test_error_class_enum_values():
+    expected = {
+        "llm_rate_limit", "llm_timeout", "llm_other",
+        "e2b_timeout", "e2b_exec_error",
+        "parse_error", "spawn_budget_exhausted", "unknown",
+    }
+    assert {e.value for e in ErrorClass} == expected
+
+def test_validate_accepts_enum_and_string():
+    assert _validate_error_class(None) is None
+    assert _validate_error_class(ErrorClass.LLM_TIMEOUT) == "llm_timeout"
+    assert _validate_error_class("e2b_timeout") == "e2b_timeout"
+
+def test_validate_rejects_unknown_string():
+    with pytest.raises(ValueError):
+        _validate_error_class("not_a_class")
+```
+
+- [ ] **Step 2: Implement metrics helper**
 
 ```python
 # src/deep_agent/service/metrics.py
+from __future__ import annotations
 import uuid
+from enum import Enum
 from deep_agent.db.session import db_session
 from deep_agent.db.models import TurnMetric
+
+
+class ErrorClass(str, Enum):
+    """Pinned taxonomy for turn_metrics.error_class (spec §6)."""
+    LLM_RATE_LIMIT = "llm_rate_limit"
+    LLM_TIMEOUT = "llm_timeout"
+    LLM_OTHER = "llm_other"
+    E2B_TIMEOUT = "e2b_timeout"
+    E2B_EXEC_ERROR = "e2b_exec_error"
+    PARSE_ERROR = "parse_error"
+    SPAWN_BUDGET_EXHAUSTED = "spawn_budget_exhausted"
+    UNKNOWN = "unknown"
+
+
+def _validate_error_class(value: ErrorClass | str | None) -> str | None:
+    if value is None:
+        return None
+    if isinstance(value, ErrorClass):
+        return value.value
+    # Will raise ValueError if `value` isn't a valid enum member.
+    return ErrorClass(value).value
 
 
 def record_turn(
     *, conversation_id: uuid.UUID, model_choice: str, duration_ms: int,
     spawn_count: int, sub_agent_dispatches: int,
     tokens_in: int | None = None, tokens_out: int | None = None,
-    e2b_seconds: float | None = None, error_class: str | None = None,
+    e2b_seconds: float | None = None,
+    error_class: ErrorClass | str | None = None,
 ) -> uuid.UUID:
     turn_id = uuid.uuid4()
+    ec_text = _validate_error_class(error_class)
     with db_session() as db:
         db.add(TurnMetric(
             turn_id=turn_id, conversation_id=conversation_id,
             model_choice=model_choice, duration_ms=duration_ms,
             spawn_count=spawn_count, sub_agent_dispatches=sub_agent_dispatches,
             tokens_in=tokens_in, tokens_out=tokens_out,
-            e2b_seconds=e2b_seconds, error_class=error_class,
+            e2b_seconds=e2b_seconds, error_class=ec_text,
         ))
     return turn_id
 ```
 
-- [ ] **Step 2: Wire into `run_turn` and `astream_turn`**
+- [ ] **Step 3: Run — expect pass**
 
-After computing `trace` in both methods, call:
+Run: `pytest tests/unit/test_metrics.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 4: Wire into `run_turn` and `astream_turn`**
+
+Replace the success-only metric write with a try/except that classifies the
+error before re-raising. Pattern for both methods:
+
 ```python
-from deep_agent.service.metrics import record_turn
-record_turn(
-    conversation_id=conversation_id, model_choice=model_choice,
-    duration_ms=int((time.time() - start) * 1000),
-    spawn_count=spawn_ctrl.count,
-    sub_agent_dispatches=trace.get("sub_agent_dispatches", 0),
-)
-```
-(Add `start = time.time()` at top of `astream_turn`.)
+from deep_agent.service.metrics import record_turn, ErrorClass
 
-- [ ] **Step 3: Commit**
+start = time.time()
+err: ErrorClass | None = None
+try:
+    # ... existing body that builds the agent and invokes/streams it ...
+except TimeoutError as e:
+    err = ErrorClass.LLM_TIMEOUT if "llm" in str(e).lower() else ErrorClass.E2B_TIMEOUT
+    raise
+except Exception:
+    err = ErrorClass.UNKNOWN
+    raise
+finally:
+    record_turn(
+        conversation_id=conversation_id, model_choice=model_choice,
+        duration_ms=int((time.time() - start) * 1000),
+        spawn_count=spawn_ctrl.count if 'spawn_ctrl' in locals() else 0,
+        sub_agent_dispatches=trace.get("sub_agent_dispatches", 0) if 'trace' in locals() else 0,
+        error_class=err,
+    )
+```
+
+Specific exception types from langchain/openai/google/e2b should be mapped to
+the appropriate enum member as they're encountered during implementation. The
+catch-all `Exception → UNKNOWN` is the safety net; a spike in `unknown` rows is
+the signal to extend the taxonomy.
+
+- [ ] **Step 5: Commit**
 
 ```bash
-git add src/deep_agent/service/metrics.py src/deep_agent/service/agent_service.py
-git commit -m "feat(service): turn_metrics persistence"
+git add src/deep_agent/service/metrics.py src/deep_agent/service/agent_service.py \
+        tests/unit/test_metrics.py
+git commit -m "feat(service): turn_metrics with pinned error_class enum"
 ```
 
 ---
@@ -3204,13 +3809,102 @@ git commit -m "feat(observability): structured JSON logs"
 
 ---
 
-## Task 33: Streamlit auth/login
+## Task 33: Streamlit auth/login with signed-cookie persistence
+
+Spec §6 says: bcrypt verify → sign a session token containing `user_id` + expiry → store in `st.session_state` AND in a signed cookie so reloads don't log the user out. We use HMAC-SHA256 over the `SESSION_SECRET` (no new dep) for token signing and `streamlit-cookies-controller` for cookie I/O.
 
 **Files:**
+- Create: `src/deep_agent/auth/session.py` (token sign/verify)
 - Create: `src/deep_agent/ui/__init__.py`
-- Create: `src/deep_agent/ui/auth.py`
+- Create: `src/deep_agent/ui/auth.py` (login gate + cookie wiring)
+- Test: `tests/unit/test_auth_session.py`
 
-- [ ] **Step 1: Implement login gate**
+- [ ] **Step 1: Write failing test for token helpers**
+
+```python
+# tests/unit/test_auth_session.py
+import time
+import pytest
+from deep_agent.auth.session import make_token, verify_token
+
+def test_round_trip(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "test-secret")
+    # reset cached settings
+    import deep_agent.config as cfg; cfg._settings = None
+    tok = make_token(user_id="00000000-0000-0000-0000-000000000001", expires_in_seconds=60)
+    assert verify_token(tok) == "00000000-0000-0000-0000-000000000001"
+
+def test_tampered_token_rejected(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "test-secret")
+    import deep_agent.config as cfg; cfg._settings = None
+    tok = make_token(user_id="u", expires_in_seconds=60)
+    body, sig = tok.split(".", 1)
+    bad = body + "X." + sig
+    assert verify_token(bad) is None
+
+def test_expired_token_rejected(monkeypatch):
+    monkeypatch.setenv("SESSION_SECRET", "test-secret")
+    import deep_agent.config as cfg; cfg._settings = None
+    tok = make_token(user_id="u", expires_in_seconds=-1)
+    assert verify_token(tok) is None
+```
+
+- [ ] **Step 2: Implement token helpers**
+
+```python
+# src/deep_agent/auth/session.py
+from __future__ import annotations
+import base64
+import hashlib
+import hmac
+import json
+import time
+from deep_agent.config import get_settings
+
+
+def _b64encode(b: bytes) -> str:
+    return base64.urlsafe_b64encode(b).rstrip(b"=").decode()
+
+
+def _b64decode(s: str) -> bytes:
+    padded = s + "=" * (-len(s) % 4)
+    return base64.urlsafe_b64decode(padded.encode())
+
+
+def make_token(*, user_id: str, expires_in_seconds: int | None = None) -> str:
+    s = get_settings()
+    ttl = expires_in_seconds if expires_in_seconds is not None else s.session_cookie_expiry_days * 24 * 3600
+    payload = {"user_id": user_id, "exp": int(time.time()) + ttl}
+    body = _b64encode(json.dumps(payload, separators=(",", ":")).encode())
+    sig = hmac.new(s.session_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    return f"{body}.{sig}"
+
+
+def verify_token(token: str) -> str | None:
+    """Return the user_id if the token is valid (signed correctly + not expired), else None."""
+    s = get_settings()
+    try:
+        body, sig = token.split(".", 1)
+    except ValueError:
+        return None
+    expected = hmac.new(s.session_secret.encode(), body.encode(), hashlib.sha256).hexdigest()
+    if not hmac.compare_digest(sig, expected):
+        return None
+    try:
+        payload = json.loads(_b64decode(body))
+    except (ValueError, json.JSONDecodeError):
+        return None
+    if int(payload.get("exp", 0)) < int(time.time()):
+        return None
+    return payload.get("user_id")
+```
+
+- [ ] **Step 3: Run — expect pass**
+
+Run: `pytest tests/unit/test_auth_session.py -v`
+Expected: 3 passed.
+
+- [ ] **Step 4: Implement login gate with cookie persistence**
 
 ```python
 # src/deep_agent/ui/__init__.py
@@ -3218,15 +3912,75 @@ git commit -m "feat(observability): structured JSON logs"
 
 ```python
 # src/deep_agent/ui/auth.py
+from __future__ import annotations
+import uuid
 import streamlit as st
+from streamlit_cookies_controller import CookieController
+from deep_agent.config import get_settings
 from deep_agent.db.session import db_session
+from deep_agent.db.models import User
 from deep_agent.auth.users import verify_user
+from deep_agent.auth.session import make_token, verify_token
+
+
+def _cookies() -> CookieController:
+    # CookieController must be instantiated per-render; it reads from headers.
+    return CookieController()
+
+
+def _load_user_from_cookie() -> dict | None:
+    cookie_name = get_settings().session_cookie_name
+    token = _cookies().get(cookie_name)
+    if not token:
+        return None
+    user_id = verify_token(token)
+    if user_id is None:
+        return None
+    with db_session() as db:
+        user = db.get(User, uuid.UUID(user_id))
+        if user is None:
+            return None
+        return {"id": str(user.id), "email": user.email, "name": user.display_name or user.email}
+
+
+def _set_cookie(user_id: str) -> None:
+    s = get_settings()
+    token = make_token(user_id=user_id)
+    _cookies().set(
+        s.session_cookie_name,
+        token,
+        max_age=s.session_cookie_expiry_days * 24 * 3600,
+        same_site="strict",
+        secure=False,  # set to True behind HTTPS
+    )
+
+
+def _clear_cookie() -> None:
+    _cookies().remove(get_settings().session_cookie_name)
+
+
+def sign_out() -> None:
+    """Call from sidebar 'Sign out' button."""
+    _clear_cookie()
+    st.session_state.clear()
+    st.rerun()
 
 
 def require_login() -> dict:
-    """Renders login form if not authenticated. Returns {'id', 'email', 'name'} on success."""
+    """Renders login form if not authenticated. Returns {'id', 'email', 'name'} on success.
+
+    Source of truth on each render:
+      1. st.session_state['user'] (in-memory, fast path)
+      2. Signed cookie (survives reloads)
+      3. Login form
+    """
     if "user" in st.session_state and st.session_state["user"]:
         return st.session_state["user"]
+
+    cookie_user = _load_user_from_cookie()
+    if cookie_user is not None:
+        st.session_state["user"] = cookie_user
+        return cookie_user
 
     st.title("Deep Agent — Sign in")
     with st.form("login"):
@@ -3239,18 +3993,23 @@ def require_login() -> dict:
             if user is None:
                 st.error("Invalid email or password.")
                 st.stop()
-            st.session_state["user"] = {
+            user_dict = {
                 "id": str(user.id), "email": user.email, "name": user.display_name or user.email,
             }
+            st.session_state["user"] = user_dict
+            _set_cookie(user_dict["id"])
             st.rerun()
     st.stop()
 ```
 
-- [ ] **Step 2: Commit**
+> The sidebar's "Sign out" button (Task 34) should call `sign_out()` instead of `st.session_state.clear(); st.rerun()`. Update Task 34 accordingly during implementation if not already pulled in.
+
+- [ ] **Step 5: Commit**
 
 ```bash
-git add src/deep_agent/ui/__init__.py src/deep_agent/ui/auth.py
-git commit -m "feat(ui): login gate"
+git add src/deep_agent/auth/session.py src/deep_agent/ui/__init__.py \
+        src/deep_agent/ui/auth.py tests/unit/test_auth_session.py
+git commit -m "feat(ui,auth): login gate with HMAC-signed session cookie"
 ```
 
 ---
@@ -3269,6 +4028,8 @@ import streamlit as st
 from sqlalchemy import select, desc
 from deep_agent.db.session import db_session
 from deep_agent.db.models import Conversation
+from deep_agent.db.crud import has_document_chunks
+from deep_agent.ui.auth import sign_out
 
 MODELS = [
     "openai:gpt-4o",
@@ -3278,26 +4039,67 @@ MODELS = [
 ]
 
 
+def _models_for_conv(conv: Conversation | None) -> list[str]:
+    """Filter MODELS by the active conversation's cross-provider lock state.
+
+    No active conv → all models. Active conv with chunks → only models matching
+    its embedding_provider. Active conv without chunks → all models (spec §5
+    allows cross-provider switch in that state).
+    """
+    if conv is None:
+        return MODELS
+    with db_session() as db:
+        if not has_document_chunks(db, conversation_id=conv.id):
+            return MODELS
+    return [m for m in MODELS if m.startswith(f"{conv.embedding_provider}:")]
+
+
 def render_sidebar(user: dict) -> uuid.UUID | None:
     """Returns the selected conversation_id (creates new on first render)."""
     st.sidebar.markdown(f"**{user['name']}**")
     if st.sidebar.button("Sign out"):
-        st.session_state.clear(); st.rerun()
+        sign_out()  # clears session_state AND signed cookie, then reruns
 
     if "active_conv" not in st.session_state:
         st.session_state["active_conv"] = None
 
     if st.sidebar.button("➕ New chat", use_container_width=True):
         model = st.session_state.get("model_choice", MODELS[1])
+        # embedding_provider is locked at create from model_choice; see spec §5.
+        embedding_provider = model.split(":", 1)[0]  # 'openai' | 'gemini'
         with db_session() as db:
-            conv = Conversation(user_id=uuid.UUID(user["id"]), title="New chat", model_choice=model)
+            conv = Conversation(
+                user_id=uuid.UUID(user["id"]),
+                title=None,  # auto-generated after first assistant turn (spec §5)
+                model_choice=model,
+                embedding_provider=embedding_provider,
+            )
             db.add(conv); db.flush()
             st.session_state["active_conv"] = str(conv.id)
         st.rerun()
 
     st.sidebar.divider()
-    model_choice = st.sidebar.selectbox("Model", MODELS,
-                                        index=MODELS.index(st.session_state.get("model_choice", MODELS[1])))
+
+    # Resolve active conv to determine available models under the lock.
+    active_uuid = uuid.UUID(st.session_state["active_conv"]) if st.session_state.get("active_conv") else None
+    active_conv: Conversation | None = None
+    if active_uuid is not None:
+        with db_session() as db:
+            active_conv = db.get(Conversation, active_uuid)
+    available = _models_for_conv(active_conv)
+
+    # Default the picker to the conv's persisted model_choice, falling back to
+    # session state, falling back to a sane default. Clamp to `available`.
+    default = (
+        (active_conv.model_choice if active_conv else None)
+        or st.session_state.get("model_choice")
+        or MODELS[1]
+    )
+    if default not in available:
+        default = available[0]
+    model_choice = st.sidebar.selectbox("Model", available, index=available.index(default))
+    if active_conv and len(available) < len(MODELS):
+        st.sidebar.caption("🔒 Provider locked: this conversation has embedded documents.")
     st.session_state["model_choice"] = model_choice
 
     st.sidebar.divider()
@@ -3510,7 +4312,10 @@ FIX = Path(__file__).parent.parent / "fixtures"
 def test_pdf_turn_search_chunks(tmp_path):
     with db_session() as db:
         u = create_user(db, email=f"u-{uuid.uuid4()}@x.com", password="x", display_name=None)
-        conv = Conversation(user_id=u.id, model_choice="openai:gpt-4o-mini", title="t")
+        conv = Conversation(
+            user_id=u.id, model_choice="openai:gpt-4o-mini",
+            embedding_provider="openai", title="t",
+        )
         db.add(conv); db.flush()
         conv_id = conv.id
 
@@ -3557,23 +4362,40 @@ from deep_agent.sandbox.fake import FakeE2BSandbox
 
 
 @pytest.mark.skipif("not __import__('os').environ.get('OPENAI_API_KEY')", reason="needs OPENAI_API_KEY")
-def test_spawn_records_in_trace(tmp_path):
+def test_spawn_actually_runs_and_returns_an_answer(tmp_path):
     with db_session() as db:
         u = create_user(db, email=f"u-{uuid.uuid4()}@x.com", password="x", display_name=None)
-        conv = Conversation(user_id=u.id, model_choice="openai:gpt-4o-mini", title="t")
+        conv = Conversation(
+            user_id=u.id, model_choice="openai:gpt-4o-mini",
+            embedding_provider="openai", title="t",
+        )
         db.add(conv); db.flush()
         conv_id = conv.id
 
     svc = AgentService(sandbox_factory=lambda: FakeE2BSandbox(tmp_path / "sb"))
     out = svc.run_turn(
         conversation_id=conv_id,
-        user_message="Use spawn_specialist to make a 'haiku-writer' specialist with allowed_tools=[]. Then return its descriptor.",
+        user_message=(
+            "Use spawn_specialist with role_name='haiku-writer', allowed_tools=[], and a "
+            "system_prompt that instructs the specialist to write a haiku about postgres. "
+            "Then incorporate its 'answer' into your final response verbatim."
+        ),
         model_choice="openai:gpt-4o-mini",
     )
 
+    # The spawn was counted...
     assert out["trace"]["spawn_count"] >= 1
+    spawns = out["trace"]["spawns"]
+    assert len(spawns) >= 1
+    # ...and the spawned react agent actually produced an answer string.
+    first_spawn = spawns[0]
+    assert first_spawn["role_name"] == "haiku-writer"
+    assert first_spawn["allowed_tools"] == []
+    assert isinstance(first_spawn["answer"], str) and len(first_spawn["answer"]) > 0
+
     with db_session() as db:
         last = db.query(Message).filter_by(conversation_id=conv_id, role="assistant").order_by(Message.created_at.desc()).first()
+        assert last is not None
         assert last.trace_json["spawn_count"] >= 1
 ```
 
@@ -3613,7 +4435,10 @@ from deep_agent.sandbox.fake import FakeE2BSandbox
 def test_second_turn_sees_first(tmp_path):
     with db_session() as db:
         u = create_user(db, email=f"u-{uuid.uuid4()}@x.com", password="x", display_name=None)
-        conv = Conversation(user_id=u.id, model_choice="openai:gpt-4o-mini", title="t")
+        conv = Conversation(
+            user_id=u.id, model_choice="openai:gpt-4o-mini",
+            embedding_provider="openai", title="t",
+        )
         db.add(conv); db.flush()
         conv_id = conv.id
 
