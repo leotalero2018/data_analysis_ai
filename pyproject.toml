@@ -5,7 +5,8 @@ requires-python = ">=3.11"
 dependencies = [
     "streamlit>=1.36",
     "streamlit-cookies-controller>=0.0.4",
-    "langgraph>=0.2.50",
+    "langgraph>=1.0",
+    "langgraph-checkpoint-postgres>=3.0",
     "deepagents==0.0.5",
     "langchain>=0.3",
     "langchain-openai>=0.2",
@@ -21,7 +22,7 @@ dependencies = [
     "pandas>=2.2",
     "openpyxl>=3.1",
     "e2b-code-interpreter>=1.0",
-    "langfuse>=2.50",
+    "langfuse>=4.0",
     "pydantic>=2.8",
     "pydantic-settings>=2.4",
     "python-dotenv>=1.0",
@@ -34,6 +35,7 @@ dev = [
     "pytest-cov>=5.0",
     "ruff>=0.6",
     "mypy>=1.11",
+    "reportlab>=4.0",  # fixture generation only (tests/fixtures/sample.pdf)
 ]
 
 [build-system]
